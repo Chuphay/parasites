@@ -21,7 +21,27 @@
 
 #include "stmlib/stmlib.h"
 #include "clouds/dsp/frame.h"
+#include "clouds/dsp/chord_waves.h"
+#include "stmlib/dsp/filter.h"
 #include "stmlib/dsp/parameter_interpolator.h"
+
+// ---------------------------------------------------------------------------
+// What the TEXTURE knob does in chord mode. Pick one at build time, either by
+// editing the default below or with -DCHORD_TEXTURE_MODE=1 in CPPFLAGS.
+//   0  DJ filter (the stock Parasites filter: low-pass left, high-pass right)
+//   1  Strum: a trigger plays the notes of the chord one after another,
+//      lowest first. Fully left they sound together; right = slower strum.
+//      Each note has its own attack/release envelope.
+//   2  Low-pass gate, from Plaits: trigger-driven "ping" through a vactrol-like
+//      low-pass gate. SIZE is the decay; TEXTURE is the colour (left: mostly
+//      volume, right: mostly brightness). The attack time follows the pitch.
+// ---------------------------------------------------------------------------
+#define CHORD_TEXTURE_FILTER 0
+#define CHORD_TEXTURE_STRUM 1
+#define CHORD_TEXTURE_LPG 2
+#ifndef CHORD_TEXTURE_MODE
+#define CHORD_TEXTURE_MODE CHORD_TEXTURE_FILTER
+#endif
 
 namespace clouds {
 
@@ -31,6 +51,35 @@ const int kChordNumChords = 11;
 const int kChordNumHarmonics = 3;
 const int kChordMaxBlock = 16;
 const float kChordInversionSteps = 8.0f;
+const int kChordTextureMode = CHORD_TEXTURE_MODE;
+// false: a trigger always plays a full attack-release cycle, whatever the
+// length of the gate. true: the sound holds while the gate is high (use it
+// with a keyboard or long gates).
+const bool kChordSustainOnGate = false;
+// The point of the DENSITY knob where each voice hands over from the
+// divide-down (drawbar) sound to the wavetable. Slightly different per voice,
+// as in Plaits, so that the chord changes note by note.
+const float kChordFadePoint[kChordNumVoices] = {
+  0.55f, 0.47f, 0.49f, 0.51f, 0.53f
+};
+
+// Auto-pan rates in Hz (one per voice), slow and all different.
+const float kChordPanRate[kChordNumVoices] = {0.20f, 0.27f, 0.34f, 0.41f, 0.48f};
+
+// sin and cos of a phase in 0..1 (one full turn), small polynomial, no libm.
+inline float ChordSine(float phase) {
+  float t = phase * 2.0f;  // 0..2
+  float sign = 1.0f;
+  if (t >= 1.0f) { t -= 1.0f; sign = -1.0f; }
+  float y = 4.0f * t * (1.0f - t);
+  y = y * (0.775f + 0.225f * y);
+  return sign * y;
+}
+inline float ChordCosine(float phase) {
+  phase += 0.25f;
+  if (phase >= 1.0f) phase -= 1.0f;
+  return ChordSine(phase);
+}
 
 // 2^x without libm. This firmware's linker script parks libm in an unloaded
 // RAM section, so any call to powf/expf/... jumps into empty memory and the
@@ -222,6 +271,95 @@ class ChordOscillator {
 // ---------------------------------------------------------------------------
 // Chord table and inversions (from Plaits ChordBank).
 // ---------------------------------------------------------------------------
+// Wavetable oscillator of the Plaits chord engine: reads a table of integrated
+// waves, differentiates it, and low-passes it for the pitch (a cheap
+// band-limiting). Port of plaits/dsp/oscillator/wavetable_oscillator.h
+// (MIT licence, Emilie Gillet), for a table of kChordNumWaves waves.
+class ChordWavetableOscillator {
+ public:
+  ChordWavetableOscillator() { }
+  ~ChordWavetableOscillator() { }
+
+  inline void Init() {
+    phase_ = 0.0f;
+    frequency_ = 0.0f;
+    amplitude_ = 0.0f;
+    waveform_ = 0.0f;
+    lp_ = 0.0f;
+    previous_ = 0.0f;
+    differentiated_ = 0.0f;
+  }
+
+  // waveform: 0..1 scans through the table. Adds to out.
+  inline void Render(
+      float frequency, float amplitude, float waveform, float* out,
+      size_t size) {
+    if (frequency < 0.0000001f) frequency = 0.0000001f;
+    if (frequency > 0.25f) frequency = 0.25f;
+    amplitude *= 1.0f - 2.0f * frequency;          // attenuate high notes
+    amplitude *= 1.0f / (frequency * 131072.0f);   // undo the integration
+    waveform *= float(kChordNumWaves) - 1.0001f;
+
+    const float inverse_size = 1.0f / float(size);
+    const float frequency_step = (frequency - frequency_) * inverse_size;
+    const float amplitude_step = (amplitude - amplitude_) * inverse_size;
+    const float waveform_step = (waveform - waveform_) * inverse_size;
+    float f = frequency_;
+    float a = amplitude_;
+    float w = waveform_;
+    float phase = phase_;
+    float lp = lp_;
+    float previous = previous_;
+    float differentiated = differentiated_;
+    while (size--) {
+      f += frequency_step;
+      a += amplitude_step;
+      w += waveform_step;
+      float cutoff = float(kChordWaveSize) * f;
+      if (cutoff > 1.0f) cutoff = 1.0f;
+      phase += f;
+      if (phase >= 1.0f) phase -= 1.0f;
+
+      const int32_t wave = static_cast<int32_t>(w);
+      const float wave_fractional = w - static_cast<float>(wave);
+      const float p = phase * float(kChordWaveSize);
+      int32_t index = static_cast<int32_t>(p);
+      const float index_fractional = p - static_cast<float>(index);
+      if (index > kChordWaveSize - 1) index = kChordWaveSize - 1;
+
+      const int16_t* t0 = kChordWaves[wave];
+      const int16_t* t1 = kChordWaves[wave + 1];
+      const float x0 = float(t0[index]) +
+          (float(t0[index + 1]) - float(t0[index])) * index_fractional;
+      const float x1 = float(t1[index]) +
+          (float(t1[index + 1]) - float(t1[index])) * index_fractional;
+      const float s = x0 + (x1 - x0) * wave_fractional;
+
+      // Differentiate (with a one-pole low-pass), then low-pass again.
+      differentiated += cutoff * ((s - previous) - differentiated);
+      previous = s;
+      lp += cutoff * (differentiated - lp);
+      *out++ += a * lp;
+    }
+    frequency_ = frequency;
+    amplitude_ = amplitude;
+    waveform_ = waveform;
+    phase_ = phase;
+    lp_ = lp;
+    previous_ = previous;
+    differentiated_ = differentiated;
+  }
+
+ private:
+  float phase_;
+  float frequency_;
+  float amplitude_;
+  float waveform_;
+  float lp_;
+  float previous_;
+  float differentiated_;
+};
+
 class ChordTable {
  public:
   ChordTable() { }
@@ -309,6 +447,100 @@ class ChordTable {
 
 
 // ---------------------------------------------------------------------------
+// Low-pass gate, ported from Plaits (plaits/dsp/envelope.h LPGEnvelope and
+// plaits/dsp/fx/low_pass_gate.h), Copyright 2014 Emilie Gillet, MIT licensed
+// (see the notice above ChordEnsemble). Changes: the envelope has Reset() so it
+// can follow the drone, and the filter frequency is rescaled from Plaits'
+// 48 kHz to the current sample rate by the caller.
+// ---------------------------------------------------------------------------
+class ChordLPGEnvelope {
+ public:
+  ChordLPGEnvelope() { }
+  ~ChordLPGEnvelope() { }
+
+  void Init() { Reset(0.0f); }
+  void Reset(float level) {
+    vactrol_state_ = level;
+    gain_ = level;
+    frequency_ = 0.5f;
+    hf_bleed_ = 0.0f;
+    ramp_up_ = false;
+  }
+
+  void Trigger() { ramp_up_ = true; }
+
+  void ProcessPing(float attack, float short_decay, float decay_tail,
+                   float hf) {
+    if (ramp_up_) {
+      vactrol_state_ += attack;
+      if (vactrol_state_ >= 1.0f) {
+        vactrol_state_ = 1.0f;
+        ramp_up_ = false;
+      }
+    }
+    float vactrol_input = ramp_up_ ? vactrol_state_ : 0.0f;
+    float vactrol_error = vactrol_input - vactrol_state_;
+    float vactrol_state_2 = vactrol_state_ * vactrol_state_;
+    float vactrol_state_4 = vactrol_state_2 * vactrol_state_2;
+    float tail = 1.0f - vactrol_state_;
+    float tail_2 = tail * tail;
+    float vactrol_coefficient = (vactrol_error > 0.0f)
+        ? 0.6f
+        : short_decay + (1.0f - vactrol_state_4) * decay_tail;
+    vactrol_state_ += vactrol_coefficient * vactrol_error;
+
+    gain_ = vactrol_state_;
+    frequency_ = 0.003f + 0.3f * vactrol_state_4 + hf * 0.04f;
+    hf_bleed_ = (tail_2 + (1.0f - tail_2) * hf) * hf * hf;
+  }
+
+  float gain() const { return gain_; }
+  float frequency() const { return frequency_; }  // at 48 kHz
+  float hf_bleed() const { return hf_bleed_; }
+
+ private:
+  float vactrol_state_;
+  float gain_;
+  float frequency_;
+  float hf_bleed_;
+  bool ramp_up_;
+
+  DISALLOW_COPY_AND_ASSIGN(ChordLPGEnvelope);
+};
+
+class ChordLowPassGate {
+ public:
+  ChordLowPassGate() { }
+  ~ChordLowPassGate() { }
+
+  void Init() {
+    previous_gain_ = 0.0f;
+    filter_.Init();
+  }
+
+  void Process(float gain, float frequency, float hf_bleed, float* in_out,
+               size_t size) {
+    // Linear gain ramp over the block (what ParameterInterpolator does).
+    const float step = (gain - previous_gain_) / float(size);
+    float g = previous_gain_;
+    filter_.set_f_q<stmlib::FREQUENCY_DIRTY>(frequency, 0.4f);
+    for (size_t i = 0; i < size; ++i) {
+      g += step;
+      const float s = in_out[i] * g;
+      const float lp = filter_.Process<stmlib::FILTER_MODE_LOW_PASS>(s);
+      in_out[i] = lp + (s - lp) * hf_bleed;
+    }
+    previous_gain_ = gain;
+  }
+
+ private:
+  float previous_gain_;
+  stmlib::Svf filter_;
+
+  DISALLOW_COPY_AND_ASSIGN(ChordLowPassGate);
+};
+
+// ---------------------------------------------------------------------------
 // The mode itself.
 // ---------------------------------------------------------------------------
 class ChordSynth {
@@ -322,7 +554,9 @@ class ChordSynth {
     chords_.Init();
     root_hz_ = 65.406f;
     inversion_ = 0.0f;
-    registration_ = 3.0f / 7.0f;  // "Full saw" until DENSITY takes it over.
+    registration_ = 0.265f;  // "Full saw" until DENSITY takes it over.
+    morph_lp_ = registration_;
+    for (int i = 0; i < kChordNumVoices; ++i) wave_[i].Init();
     attack_ = 0.1f;
     release_ = 0.3f;
     env_ = 0.0f;
@@ -332,6 +566,20 @@ class ChordSynth {
     seen_trigger_ = false;
     drone_hold_ = false;
     width_ = 0.0f;
+    for (int i = 0; i < kChordNumVoices; ++i) {
+      pan_phase_[i] = 0.2f * float(i);  // spread over the cycle, never reset
+    }
+    strum_ = 0.0f;
+    lpg_colour_ = 0.5f;
+    lpg_decay_ = 0.5f;
+    lpg_envelope_.Init();
+    lpg_[0].Init();
+    lpg_[1].Init();
+    for (int i = 0; i < kChordNumVoices; ++i) {
+      voice_env_[i] = 0.0f;
+      voice_attacking_[i] = false;
+      voice_pending_[i] = 0;
+    }
   }
 
   // Root as a MIDI note number (float, so V/OCT can be fractional).
@@ -340,6 +588,12 @@ class ChordSynth {
   }
   void set_chord(float x) { chords_.set_chord(x); }
   void set_width(float x) { width_ = Clip(x); }
+  // Used when CHORD_TEXTURE_MODE is STRUM / LPG (0..1 knob values).
+  void set_strum(float x) { strum_ = Clip(x); }
+  void set_lpg(float colour, float decay) {
+    lpg_colour_ = Clip(colour);
+    lpg_decay_ = Clip(decay);
+  }
   // The inversion knob (0..1) spans kChordInversionSteps inversion steps.
   // One step moves the lowest note of the chord up an octave, so 4 steps move
   // the whole chord up one octave. Plaits goes all the way to 20 steps (5
@@ -365,32 +619,52 @@ class ChordSynth {
   // Renders `size` frames (size <= kChordMaxBlock) to left / right.
   void Render(float* left, float* right, size_t size) {
     if (size > kChordMaxBlock) size = kChordMaxBlock;
+    bool triggered = false;
+    bool first_trigger = false;
     if (gate_ && !previous_gate_) {
+      first_trigger = !seen_trigger_;
       seen_trigger_ = true;
       stage_attacking_ = true;
+      triggered = true;
     }
     previous_gate_ = gate_;
+    const bool is_drone = drone();
 
     float out[kChordMaxBlock];
     float aux[kChordMaxBlock];
     for (size_t k = 0; k < size; ++k) { out[k] = 0.0f; aux[k] = 0.0f; }
 
+    // DENSITY (registration_): the first 46% of the knob walks through the
+    // drawbar registrations, the rest scans the wavetable (as in Plaits).
+    morph_lp_ += 0.1f * (registration_ - morph_lp_);
+    float registration = 1.0f - morph_lp_ * 2.15f;
+    if (registration < 0.0f) registration = 0.0f;
+    float waveform = (morph_lp_ - 0.535f) * 2.15f;
+    if (waveform < 0.0f) waveform = 0.0f;
+    if (waveform > 1.0f) waveform = 1.0f;
     float harmonics[kChordNumHarmonics * 2 + 2];
-    ComputeRegistration(registration_, harmonics);
+    ComputeRegistration(registration, harmonics);
     harmonics[kChordNumHarmonics * 2] = 0.0f;
 
     float ratios[kChordNumVoices];
     float note_amplitudes[kChordNumVoices];
     int aux_mask = chords_.ComputeInversion(inversion_, ratios, note_amplitudes);
 
+    if (kChordTextureMode == CHORD_TEXTURE_STRUM) {
+      UpdateVoiceEnvelopes(size, is_drone, triggered, first_trigger, ratios,
+                           note_amplitudes);
+    }
+
     // Plaits detunes slightly flat; keep that. The factor 4 undoes Plaits'
     // two-octave drop so that set_root() is the actual root.
     const float f0 = root_hz_ / sample_rate_ * 0.998f * 4.0f;
+    float voice_gain[kChordNumVoices];
+    for (int v = 0; v < kChordNumVoices; ++v) {
+      voice_gain[v] =
+          (kChordTextureMode == CHORD_TEXTURE_STRUM) ? voice_env_[v] : 1.0f;
+    }
     for (int note = 0; note < kChordNumVoices; ++note) {
-      // Alternate voices between the two channels, as Plaits' string machine
-      // does, so that the chord can be spread over the stereo field.
       (void)aux_mask;
-      float* destination = (note & 1) ? aux : out;
       float note_f0 = f0 * ratios[note];
       // Fold notes that would be too high down by octaves, so that high
       // inversions (and high roots) wrap around instead of fading to silence.
@@ -399,9 +673,38 @@ class ChordSynth {
       float gain = 4.0f - note_f0 * 32.0f;  // fade out near Nyquist
       if (gain < 0.0f) gain = 0.0f;
       if (gain > 1.0f) gain = 1.0f;
+      // Each voice has its own slow, free-running auto-pan (it never restarts
+      // on a trigger). width_ scales how far it swings; 0 = everything centred.
+      pan_phase_[note] += kChordPanRate[note] * float(size) / sample_rate_;
+      if (pan_phase_[note] >= 1.0f) pan_phase_[note] -= 1.0f;
+      const float pan = 0.5f + 0.5f * width_ * ChordSine(pan_phase_[note]);
       if (gain > 0.0f) {
-        voice_[note].Render(
-            note_f0, harmonics, note_amplitudes[note] * gain, destination, size);
+        float voice_buffer[kChordMaxBlock];
+        for (size_t k = 0; k < size; ++k) voice_buffer[k] = 0.0f;
+        float wave_amount = 50.0f * (morph_lp_ - kChordFadePoint[note]);
+        if (wave_amount < 0.0f) wave_amount = 0.0f;
+        if (wave_amount > 1.0f) wave_amount = 1.0f;
+        if (wave_amount > 0.0f) {
+          wave_[note].Render(
+              note_f0 * 1.004f,
+              note_amplitudes[note] * wave_amount * voice_gain[note],
+              waveform, voice_buffer, size);
+        }
+        if (wave_amount < 1.0f) {
+          voice_[note].Render(
+              note_f0, harmonics,
+              note_amplitudes[note] * gain * (1.0f - wave_amount) *
+                  voice_gain[note],
+              voice_buffer, size);
+        }
+        // Equal-power pan; both gains are 1.0 at the centre.
+        const float angle_l = 0.25f * pan;           // 0 .. 0.25 of a cycle
+        const float cl = 1.41421356f * ChordCosine(angle_l);
+        const float cr = 1.41421356f * ChordSine(angle_l);
+        for (size_t k = 0; k < size; ++k) {
+          out[k] += voice_buffer[k] * cl;
+          aux[k] += voice_buffer[k] * cr;
+        }
       }
     }
 
@@ -409,11 +712,13 @@ class ChordSynth {
     // gate edge starts the attack; it always runs to full level (so a short
     // trigger gives a full AR), then holds while the gate is high and
     // releases when it goes low.
-    const bool is_drone = drone();
     const float a_coef = Coefficient(attack_);
     const float r_coef = Coefficient(release_);
+    const bool global_envelope = (kChordTextureMode == CHORD_TEXTURE_FILTER);
     for (size_t i = 0; i < size; ++i) {
-      if (is_drone) {
+      if (!global_envelope) {
+        env_ = 1.0f;  // strum: per-voice envelopes. LPG: the gate does it.
+      } else if (is_drone) {
         env_ += 0.002f * (1.0f - env_);  // short fade-in, no click
         stage_attacking_ = false;
       } else if (stage_attacking_) {
@@ -422,20 +727,117 @@ class ChordSynth {
           env_ = 1.0f;
           stage_attacking_ = false;
         }
-      } else if (!gate_) {
+      } else if (!gate_ || !kChordSustainOnGate) {
         env_ += r_coef * (0.0f - env_);
       }  // else: gate held, sustain at current level
-      // width_ = 0: both channels carry the whole chord. width_ = 1: the even
-      // voices are hard left and the odd voices hard right.
-      float l = out[i] + (1.0f - width_) * aux[i];
-      float r = aux[i] + (1.0f - width_) * out[i];
+      float l = out[i];
+      float r = aux[i];
       left[i] = l * env_;
       right[i] = r * env_;
+    }
+
+    if (kChordTextureMode == CHORD_TEXTURE_LPG) {
+      ProcessLowPassGate(left, right, size, is_drone, triggered);
     }
   }
 
  private:
   static float Clip(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+  // 1 - (1 - a)^n: a per-sample one-pole coefficient made block-rate.
+  static float BlockCoefficient(float a, size_t n) {
+    float keep = 1.0f;
+    const float b = 1.0f - a;
+    for (size_t i = 0; i < n; ++i) keep *= b;
+    return 1.0f - keep;
+  }
+
+  // STRUM mode: one attack/release envelope per voice, updated once per
+  // block. On a trigger, voice v starts after (its rank by pitch) strum steps.
+  void UpdateVoiceEnvelopes(size_t size, bool is_drone, bool triggered,
+                            bool first_trigger, const float* ratios,
+                            const float* note_amplitudes) {
+    if (triggered) {
+      // Time between notes: nothing at the far left, about 20 ms at 9 o'clock,
+      // 120 ms at 2 o'clock, 0.36 s fully clockwise (exponential).
+      float ramp = strum_ * 12.5f;
+      if (ramp > 1.0f) ramp = 1.0f;
+      const float step =
+          ramp * 0.00908f * ChordExp2(5.32f * strum_) * sample_rate_;
+      for (int v = 0; v < kChordNumVoices; ++v) {
+        int rank = 0;
+        if (note_amplitudes[v] > 0.01f) {
+          for (int u = 0; u < kChordNumVoices; ++u) {
+            if (u != v && note_amplitudes[u] > 0.01f &&
+                (ratios[u] < ratios[v] || (ratios[u] == ratios[v] && u < v))) {
+              ++rank;
+            }
+          }
+        }
+        voice_pending_[v] = static_cast<int32_t>(rank * step);
+        if (rank > 0 && first_trigger && strum_ > 0.02f) {
+          voice_env_[v] = 0.0f;  // leave the drone, then strum in
+        }
+        if (voice_pending_[v] == 0) voice_attacking_[v] = true;
+      }
+    }
+    const float a_block = BlockCoefficient(Coefficient(attack_), size);
+    const float r_block = BlockCoefficient(Coefficient(release_), size);
+    const float d_block = BlockCoefficient(0.002f, size);
+    for (int v = 0; v < kChordNumVoices; ++v) {
+      if (is_drone) {
+        voice_env_[v] += d_block * (1.0f - voice_env_[v]);
+        voice_attacking_[v] = false;
+        voice_pending_[v] = 0;
+        continue;
+      }
+      if (voice_pending_[v] > 0) {
+        voice_pending_[v] -= static_cast<int32_t>(size);
+        if (voice_pending_[v] <= 0) {
+          voice_pending_[v] = 0;
+          voice_attacking_[v] = true;
+        }
+      }
+      if (voice_attacking_[v]) {
+        voice_env_[v] += a_block * (1.1f - voice_env_[v]);
+        if (voice_env_[v] >= 1.0f) {
+          voice_env_[v] = 1.0f;
+          voice_attacking_[v] = false;
+        }
+      } else if (!gate_ || !kChordSustainOnGate) {
+        voice_env_[v] += r_block * (0.0f - voice_env_[v]);
+      }
+    }
+  }
+
+  // LPG mode: Plaits' "ping" low-pass gate on the whole chord, left and right.
+  // In drone it is bypassed (and held fully open so that the first trigger
+  // starts from the drone's level).
+  void ProcessLowPassGate(float* left, float* right, size_t size,
+                          bool is_drone, bool triggered) {
+    if (is_drone) {
+      lpg_envelope_.Reset(1.0f);
+      lpg_[0].Process(1.0f, 0.45f, 1.0f, left, size);
+      lpg_[1].Process(1.0f, 0.45f, 1.0f, right, size);
+      return;
+    }
+    const float hf = lpg_colour_;
+    const float block_time = float(size) / sample_rate_;
+    const float short_decay =
+        200.0f * block_time * ChordExp2(-8.0f * lpg_decay_);
+    const float decay_tail =
+        20.0f * block_time * ChordExp2(-6.0f * lpg_decay_ + hf) - short_decay;
+    // Plaits: the attack lasts half a period of the note.
+    const float attack = 2.0f * root_hz_ * block_time;
+    if (triggered) lpg_envelope_.Trigger();
+    lpg_envelope_.ProcessPing(attack, short_decay, decay_tail, hf);
+    float frequency = lpg_envelope_.frequency() * (48000.0f / sample_rate_);
+    if (frequency > 0.45f) frequency = 0.45f;
+    lpg_[0].Process(lpg_envelope_.gain(), frequency, lpg_envelope_.hf_bleed(),
+                    left, size);
+    lpg_[1].Process(lpg_envelope_.gain(), frequency, lpg_envelope_.hf_bleed(),
+                    right, size);
+  }
 
   // 0..1 -> time constant 1 ms .. 4 s (exponential), as a per-sample one-pole
   // coefficient.
@@ -476,7 +878,9 @@ class ChordSynth {
 
   float root_hz_;
   float inversion_;
-  float registration_;
+  float registration_;  // DENSITY: drawbars, then wavetable
+  float morph_lp_;
+  ChordWavetableOscillator wave_[kChordNumVoices];
   float attack_;
   float release_;
   float env_;
@@ -486,6 +890,15 @@ class ChordSynth {
   bool seen_trigger_;
   bool drone_hold_;
   float width_;
+  float pan_phase_[kChordNumVoices];
+  float strum_;
+  float lpg_colour_;
+  float lpg_decay_;
+  ChordLPGEnvelope lpg_envelope_;
+  ChordLowPassGate lpg_[2];
+  float voice_env_[kChordNumVoices];
+  bool voice_attacking_[kChordNumVoices];
+  int32_t voice_pending_[kChordNumVoices];
 
   DISALLOW_COPY_AND_ASSIGN(ChordSynth);
 };

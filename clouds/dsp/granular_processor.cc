@@ -172,6 +172,8 @@ void GranularProcessor::ProcessGranular(
         chord_synth_.set_registration(parameters_.density);
         chord_synth_.set_gate(parameters_.gate);
         chord_synth_.set_width(parameters_.stereo_spread);
+        chord_synth_.set_strum(parameters_.texture);              // STRUM mode
+        chord_synth_.set_lpg(parameters_.texture, parameters_.size);  // LPG mode
         chord_synth_.set_drone_hold(parameters_.freeze);
 
         float left[kChordMaxBlock];
@@ -195,7 +197,7 @@ void GranularProcessor::ProcessGranular(
         chord_ensemble_.set_depth(0.35f + 0.65f * parameters_.stereo_spread);
         chord_ensemble_.Process(output, size);
         // Make up for the level lost by spreading the voices and the chorus.
-        const float spread_gain = 1.0f + 0.9f * parameters_.stereo_spread;
+        const float spread_gain = 1.0f + 0.5f * parameters_.stereo_spread;
         for (size_t k = 0; k < size; ++k) {
           output[k].l *= spread_gain;
           output[k].r *= spread_gain;
@@ -421,7 +423,8 @@ void GranularProcessor::Process(
   // Apply filters.
   if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
       playback_mode_ == PLAYBACK_MODE_STRETCH ||
-      playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
+      (playback_mode_ == PLAYBACK_MODE_SPECTRAL &&
+       kChordTextureMode == CHORD_TEXTURE_FILTER)) {
     float cutoff = parameters_.texture;
     float lp_cutoff = 0.5f * SemitonesToRatio(
         (cutoff < 0.5f ? cutoff - 0.5f : 0.0f) * 216.0f);
