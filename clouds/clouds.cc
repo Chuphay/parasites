@@ -48,7 +48,7 @@ Settings settings;
 Ui ui;
 
 // Pre-allocate big blocks in main memory and CCM. No malloc here.
-uint8_t block_mem[118784];
+uint8_t block_mem[114688];  // stock: 118784. The pitch shifter needs the first 49152 bytes after the sample memory, so this is as small as it can safely be (more stack room).
 uint8_t block_ccm[65536 - 128] __attribute__ ((section (".ccmdata")));
 
 int __errno;

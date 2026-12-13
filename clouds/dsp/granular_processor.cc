@@ -149,12 +149,56 @@ void GranularProcessor::ProcessGranular(
         randomization -= 0.05f;
         CONSTRAIN(randomization, 0.0f, 1.0f);
         parameters_.spectral.phase_randomization = randomization;
-        phase_vocoder_.Process(parameters_, input, output, size);
-        
-        if (num_channels_ == 1) {
-          for (size_t i = 0; i < size; ++i) {
-            output[i].r = output[i].l;
+        // Chord mode (replaces Spectral). All the knob mapping lives here,
+        // so it is easy to change:
+        //   POSITION chord, BLEND-feedback page inversion, PITCH + V/OCT root,
+        //   SIZE attack + release, TEXTURE DJ filter (applied below), DENSITY
+        //   waveform, TRIG gate, FREEZE holds the drone.
+        chord_synth_.set_root(kChordRootNote + parameters_.pitch);
+        chord_synth_.set_chord(parameters_.position);
+        chord_synth_.set_inversion(parameters_.feedback);
+        // SIZE alone sets both times. The chord engine takes 0..1 knob values
+        // that map to a time constant of 1 ms .. 4 s, exponentially.
+        //   Release: 3 ms at the far left (glitchy), ~0.2 s at noon,
+        //            ~2.5 s at the far right.
+        //   Attack: 1 ms up to noon, then slowing to ~2 s at the far right.
+        const float sz = parameters_.size;
+        const float release_knob = sz <= 0.5f
+            ? 0.1325f + 1.023f * sz
+            : 0.644f + 0.598f * (sz - 0.5f);
+        const float attack_knob = sz <= 0.5f ? 0.0f : 1.834f * (sz - 0.5f);
+        chord_synth_.set_attack(attack_knob);
+        chord_synth_.set_release(release_knob);
+        chord_synth_.set_registration(parameters_.density);
+        chord_synth_.set_gate(parameters_.gate);
+        chord_synth_.set_width(parameters_.stereo_spread);
+        chord_synth_.set_drone_hold(parameters_.freeze);
+
+        float left[kChordMaxBlock];
+        float right[kChordMaxBlock];
+        size_t done = 0;
+        while (done < size) {
+          size_t n = size - done;
+          if (n > kChordMaxBlock) n = kChordMaxBlock;
+          chord_synth_.Render(left, right, n);
+          for (size_t k = 0; k < n; ++k) {
+            output[done + k].l = left[k];
+            output[done + k].r = right[k];
           }
+          done += n;
+        }
+
+        // STEREO SPREAD page of BLEND: ensemble (chorus + width). Fully
+        // counter-clockwise it is off. As in Plaits' string machine, the
+        // modulation depth grows with the amount.
+        chord_ensemble_.set_amount(parameters_.stereo_spread);
+        chord_ensemble_.set_depth(0.35f + 0.65f * parameters_.stereo_spread);
+        chord_ensemble_.Process(output, size);
+        // Make up for the level lost by spreading the voices and the chorus.
+        const float spread_gain = 1.0f + 0.9f * parameters_.stereo_spread;
+        for (size_t k = 0; k < size; ++k) {
+          output[k].l *= spread_gain;
+          output[k].r *= spread_gain;
         }
       }
       break;
@@ -314,10 +358,13 @@ void GranularProcessor::Process(
   
   // Apply feedback, with high-pass filtering to prevent build-ups at very
   // low frequencies (causing large DC swings).
-  float feedback = parameters_.feedback;
+  // In chord mode the feedback page of BLEND is the inversion, not feedback.
+  float feedback = playback_mode_ == PLAYBACK_MODE_SPECTRAL
+      ? 0.5f : parameters_.feedback;
 
   if (playback_mode_ != PLAYBACK_MODE_OLIVERB &&
-      playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
+      playback_mode_ != PLAYBACK_MODE_RESONESTOR &&
+      playback_mode_ != PLAYBACK_MODE_SPECTRAL) {
     ONE_POLE(freeze_lp_, parameters_.freeze ? 1.0f : 0.0f, 0.0005f)
     float cutoff = (20.0f + 100.0f * feedback * feedback) / sample_rate();
     fb_filter_[0].set_f_q<FREQUENCY_FAST>(cutoff, 0.75f);
@@ -373,7 +420,8 @@ void GranularProcessor::Process(
   
   // Apply filters.
   if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
-      playback_mode_ == PLAYBACK_MODE_STRETCH) {
+      playback_mode_ == PLAYBACK_MODE_STRETCH ||
+      playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
     float cutoff = parameters_.texture;
     float lp_cutoff = 0.5f * SemitonesToRatio(
         (cutoff < 0.5f ? cutoff - 0.5f : 0.0f) * 216.0f);
@@ -567,7 +615,10 @@ void GranularProcessor::Prepare() {
     float sr = sample_rate();
 
     BufferAllocator allocator(workspace, workspace_size);
-    diffuser_.Init(allocator.Allocate<float>(2048));
+    // The diffuser is not used in chord mode; its memory goes to the ensemble.
+    if (playback_mode_ != PLAYBACK_MODE_SPECTRAL) {
+      diffuser_.Init(allocator.Allocate<float>(2048));
+    }
 
     uint16_t* reverb_buffer = allocator.Allocate<uint16_t>(16384);
     if (playback_mode_ == PLAYBACK_MODE_OLIVERB) {
@@ -589,6 +640,8 @@ void GranularProcessor::Prepare() {
           buffer, buffer_size,
           lut_sine_window_4096, 4096,
           num_channels_, resolution(), sr);
+      chord_synth_.Init(sr);
+      chord_ensemble_.Init(allocator.Allocate<float>(1024), sr);
     } else if (playback_mode_ == PLAYBACK_MODE_RESONESTOR) {
       float* buf = (float*)buffer[0];
       resonestor_.Init(buf);
@@ -616,9 +669,7 @@ void GranularProcessor::Prepare() {
     previous_playback_mode_ = playback_mode_;
   }
   
-  if (playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
-    phase_vocoder_.Buffer();
-  } else if (playback_mode_ == PLAYBACK_MODE_STRETCH ||
+  if (playback_mode_ == PLAYBACK_MODE_STRETCH ||
              playback_mode_ == PLAYBACK_MODE_OLIVERB) {
     if (resolution() == 8) {
       ws_player_.LoadCorrelator(buffer_8_);

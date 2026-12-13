@@ -32,6 +32,7 @@
 #include "stmlib/stmlib.h"
 #include "stmlib/dsp/filter.h"
 
+#include "clouds/dsp/chord_synth.h"
 #include "clouds/dsp/correlator.h"
 #include "clouds/dsp/frame.h"
 #include "clouds/dsp/fx/diffuser.h"
@@ -188,6 +189,8 @@ class GranularProcessor {
   WSOLASamplePlayer ws_player_;
   LoopingSamplePlayer looper_;
   PhaseVocoder phase_vocoder_;
+  ChordSynth chord_synth_;
+  ChordEnsemble chord_ensemble_;
   
   Diffuser diffuser_;
   Reverb reverb_;
