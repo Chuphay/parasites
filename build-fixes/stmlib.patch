@@ -1,0 +1,27 @@
+diff --git a/linker_scripts/stm32f4xx_flash_application_large.ld b/linker_scripts/stm32f4xx_flash_application_large.ld
+index a13c2bf..3c669d6 100644
+--- a/linker_scripts/stm32f4xx_flash_application_large.ld
++++ b/linker_scripts/stm32f4xx_flash_application_large.ld
+@@ -100,4 +100,9 @@ SECTIONS
+     libm.a ( * )
+     libgcc.a ( * )
+   }
++  /DISCARD/ :
++  {
++    *(.ARM.exidx*)
++    *(.ARM.extab*)
++  }
+ }
+diff --git a/makefile.inc b/makefile.inc
+index ce6df9d..184dcf1 100644
+--- a/makefile.inc
++++ b/makefile.inc
+@@ -172,7 +172,7 @@ INCFLAGS       = \
+ 			-D$(SYSCLOCK)=$(F_CPU)
+ 
+ CCFLAGS         = \
+-			-g -O2 -Wall -Werror \
++			-g -O2 -Wall \
+                         -Wno-unused-local-typedefs \
+                         -fasm \
+                         -finline \

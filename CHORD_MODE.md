@@ -160,3 +160,12 @@ stops being valid when the clock stops.
 - Other Plaits engines (FM, and so on) or Warps in the free modes.
 - The 17-chord Plaits table (`JON_CHORDS`). 11 chords were enough.
 - Daisy Seed reverb and delay.
+
+### Applying the build workarounds on a fresh clone
+
+After `git clone --recursive`, from the repo root:
+
+```
+git -C stmlib apply ../build-fixes/stmlib.patch
+git -C stm_audio_bootloader apply ../build-fixes/stm_audio_bootloader.patch
+```
