@@ -151,29 +151,32 @@ void GranularProcessor::ProcessGranular(
         parameters_.spectral.phase_randomization = randomization;
         // Chord mode (replaces Spectral). All the knob mapping lives here,
         // so it is easy to change:
-        //   POSITION chord, BLEND-feedback page inversion, PITCH + V/OCT root,
-        //   SIZE attack + release, TEXTURE DJ filter (applied below), DENSITY
-        //   waveform, TRIG gate, FREEZE holds the drone.
+        //   POSITION  wavetable (drawbars, then waves)
+        //   SIZE      chord
+        //   DENSITY   strum
+        //   TEXTURE   DJ filter (applied below)
+        //   PITCH + V/OCT root, TRIG gate, FREEZE holds the drone
+        //   BLEND pages: MIX = envelope (attack + release), STEREO SPREAD =
+        //   inversion, FEEDBACK = delay amount (see below), REVERB = reverb.
+        //   Because the MIX and STEREO SPREAD pages are used for other things,
+        //   the dry/wet is fixed at 100% wet and the pan / chorus amount is
+        //   fixed at kChordFixedSpread.
         chord_synth_.set_root(kChordRootNote + parameters_.pitch);
-        chord_synth_.set_chord(parameters_.position);
-        chord_synth_.set_inversion(parameters_.feedback);
-        // SIZE alone sets both times. The chord engine takes 0..1 knob values
-        // that map to a time constant of 1 ms .. 4 s, exponentially.
-        //   Release: 3 ms at the far left (glitchy), ~0.2 s at noon,
-        //            ~2.5 s at the far right.
-        //   Attack: 1 ms up to noon, then slowing to ~2 s at the far right.
-        const float sz = parameters_.size;
-        const float release_knob = sz <= 0.5f
-            ? 0.1325f + 1.023f * sz
-            : 0.644f + 0.598f * (sz - 0.5f);
-        const float attack_knob = sz <= 0.5f ? 0.0f : 1.834f * (sz - 0.5f);
+        chord_synth_.set_registration(parameters_.position);
+        chord_synth_.set_chord(parameters_.size);
+        chord_synth_.set_strum(parameters_.density);
+        const float spread = kChordFixedSpread;
+        chord_synth_.set_inversion(parameters_.stereo_spread);
+        // The envelope knob sets both times, through ChordSizeToTimes() in
+        // chord_synth.h (the curve is chosen with CHORD_SIZE_CURVE).
+        float attack_knob, release_knob;
+        ChordSizeToTimes(parameters_.dry_wet, &attack_knob, &release_knob);
         chord_synth_.set_attack(attack_knob);
         chord_synth_.set_release(release_knob);
-        chord_synth_.set_registration(parameters_.density);
         chord_synth_.set_gate(parameters_.gate);
-        chord_synth_.set_width(parameters_.stereo_spread);
-        chord_synth_.set_strum(parameters_.texture);              // STRUM mode
-        chord_synth_.set_lpg(parameters_.texture, parameters_.size);  // LPG mode
+        chord_synth_.set_width(spread);
+        // LPG build mode: TEXTURE = cutoff, the envelope knob = decay.
+        chord_synth_.set_lpg(parameters_.texture, parameters_.dry_wet);
         chord_synth_.set_drone_hold(parameters_.freeze);
         chord_synth_.set_clock_period(
             kChordClockStrum ? chord_clock_.period_seconds() : 0.0f);
@@ -192,18 +195,26 @@ void GranularProcessor::ProcessGranular(
           done += n;
         }
 
-        // STEREO SPREAD page of BLEND: ensemble (chorus + width). Fully
-        // counter-clockwise it is off. As in Plaits' string machine, the
-        // modulation depth grows with the amount.
-        chord_ensemble_.set_amount(parameters_.stereo_spread);
-        chord_ensemble_.set_depth(0.35f + 0.65f * parameters_.stereo_spread);
+        // Ensemble (chorus + width). The amount is fixed at kChordFixedSpread
+        // (0.7 = 2 o'clock). As in Plaits' string machine, the modulation
+        // depth grows with the amount.
+        chord_ensemble_.set_amount(spread);
+        chord_ensemble_.set_depth(0.35f + 0.65f * spread);
         chord_ensemble_.Process(output, size);
         // Make up for the level lost by spreading the voices and the chorus.
-        const float spread_gain = 1.0f + 0.5f * parameters_.stereo_spread;
+        const float spread_gain = 1.0f + 0.5f * spread;
         for (size_t k = 0; k < size; ++k) {
-          output[k].l *= spread_gain;
-          output[k].r *= spread_gain;
+          output[k].l *= spread_gain * kChordOutputGain;
+          output[k].r *= spread_gain * kChordOutputGain;
         }
+
+        // Delay, in time with the clock on the input. FEEDBACK page of BLEND:
+        // fully counter-clockwise it is off; the echo level and the number of
+        // repeats grow together as the knob goes up.
+        chord_delay_.set_amount(parameters_.feedback);
+        chord_delay_.set_clock_period(
+            kChordClockStrum ? chord_clock_.period_seconds() : 0.0f);
+        chord_delay_.Process(output, size);
       }
       break;
 
@@ -430,7 +441,7 @@ void GranularProcessor::Process(
   if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
       playback_mode_ == PLAYBACK_MODE_STRETCH ||
       (playback_mode_ == PLAYBACK_MODE_SPECTRAL &&
-       kChordTextureMode == CHORD_TEXTURE_FILTER)) {
+       kChordTextureMode != CHORD_TEXTURE_LPG)) {
     float cutoff = parameters_.texture;
     float lp_cutoff = 0.5f * SemitonesToRatio(
         (cutoff < 0.5f ? cutoff - 0.5f : 0.0f) * 216.0f);
@@ -462,7 +473,11 @@ void GranularProcessor::Process(
   const float post_gain = 1.2f;
 
   if (playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
-    ParameterInterpolator dry_wet_mod(&dry_wet_, parameters_.dry_wet, size);
+    // Chord mode is always 100% wet: the MIX page is the envelope.
+    const float dry_wet_target =
+        (playback_mode_ == PLAYBACK_MODE_SPECTRAL)
+            ? 0.999f : parameters_.dry_wet;
+    ParameterInterpolator dry_wet_mod(&dry_wet_, dry_wet_target, size);
     for (size_t i = 0; i < size; ++i) {
       float dry_wet = dry_wet_mod.Next();
       float fade_in = Interpolate(lut_xfade_in, dry_wet, 16.0f);
@@ -652,6 +667,22 @@ void GranularProcessor::Prepare() {
       chord_synth_.Init(sr);
       chord_clock_.Init();
       chord_ensemble_.Init(allocator.Allocate<float>(1024), sr);
+      // The delay lives in the sample buffers, which chord mode does not use
+      // (the phase vocoder above was initialised there, but never runs).
+      // Stereo: one buffer per side. Mono: the one big buffer, in two halves.
+      {
+        int16_t* delay_left = static_cast<int16_t*>(buffer[0]);
+        int16_t* delay_right;
+        size_t delay_length;
+        if (num_channels_ == 1) {
+          delay_length = buffer_size[0] / 4;
+          delay_right = delay_left + delay_length;
+        } else {
+          delay_length = buffer_size[0] / 2;
+          delay_right = static_cast<int16_t*>(buffer[1]);
+        }
+        chord_delay_.Init(delay_left, delay_right, delay_length, sr);
+      }
     } else if (playback_mode_ == PLAYBACK_MODE_RESONESTOR) {
       float* buf = (float*)buffer[0];
       resonestor_.Init(buf);

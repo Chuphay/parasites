@@ -39,8 +39,34 @@
 #define CHORD_TEXTURE_FILTER 0
 #define CHORD_TEXTURE_STRUM 1
 #define CHORD_TEXTURE_LPG 2
+// ---------------------------------------------------------------------------
+// BUILD FLAGS. Each can be set on the make line, e.g.
+//   CPPFLAGS="... -DCHORD_DELAY_RATIO=1.0f -DCHORD_FIXED_SPREAD=0.3f"
+// Without a flag, the default below is used (the default build is the one
+// described in CHORD_MODE.md).
+//   CHORD_TEXTURE_MODE   1 = strum (default), 0 = no strum, a global envelope
+//                        instead; 2 = low-pass gate (not maintained)
+//   CHORD_SIZE_CURVE     1 = pad envelope curve (default), 0 = the first, glitchy one
+//   CHORD_FIXED_SPREAD   pan + chorus amount, 0..1 (0.7 = 2 o'clock), default 0.7
+//   CHORD_DELAY_RATIO    delay time as a fraction of the clock gap, default
+//                        0.75 (dotted); 1.0f = on the clock; 0.5f = half
+//   CHORD_DELAY_PING_PONG 1 = the echoes go left-right (default), 0 = each side alone
+//   CHORD_CLOCK_FOLLOW   1 = strum steps and delay follow the clock on the
+//                        input (default), 0 = fixed 120 BPM
+//   CHORD_OUTPUT_GAIN    output level, default 1.25f (1.4f distorted a little)
+//   CHORD_ROOT_NOTE      MIDI note of the root with PITCH at noon, default 48 (C3)
+// ---------------------------------------------------------------------------
 #ifndef CHORD_TEXTURE_MODE
-#define CHORD_TEXTURE_MODE CHORD_TEXTURE_FILTER
+#define CHORD_TEXTURE_MODE CHORD_TEXTURE_STRUM
+#endif
+#ifndef CHORD_FIXED_SPREAD
+#define CHORD_FIXED_SPREAD 0.7f
+#endif
+#ifndef CHORD_OUTPUT_GAIN
+#define CHORD_OUTPUT_GAIN 1.25f
+#endif
+#ifndef CHORD_ROOT_NOTE
+#define CHORD_ROOT_NOTE 48.0f
 #endif
 
 namespace clouds {
@@ -56,6 +82,100 @@ const int kChordTextureMode = CHORD_TEXTURE_MODE;
 // length of the gate. true: the sound holds while the gate is high (use it
 // with a keyboard or long gates).
 const bool kChordSustainOnGate = false;
+
+// STRUM texture: the knob (0..1, 7 o'clock to 5 o'clock) has three zones.
+//   0 .. 0.06    no strum, all the notes together.
+//   0.06 .. 0.28 a guitar-like strum, 3 ms to 25 ms between the notes.
+//   0.30 .. 1    the time between the notes is a ratio of the clock gap, from
+//                the Parasites looping-delay table (dotted values included):
+//                10 o'clock = 1/16 of the gap, up to 4 gaps at the far right.
+// With no clock on the input, the gap is taken as 0.5 s (120 BPM).
+const float kChordStrumNoStrum = 0.06f;
+const float kChordStrumGuitarEnd = 0.28f;
+const float kChordStrumRatiosStart = 0.30f;
+const float kChordDefaultClockPeriod = 0.5f;
+// Time between the notes, as a fraction of the clock gap, from the left of
+// the knob to the right: 4 notes per gap, 3 (triplets), 2, 1.5, 1, then
+// 3/4, 1/2 and 1/4 notes per gap. (The first version had 13 steps, from
+// 1/16 to 4 gaps; to go back, put the table below back.)
+const int kChordNumStrumRatios = 8;
+const float kChordStrumRatios[kChordNumStrumRatios] = {
+  1.0f / 4.0f, 1.0f / 3.0f, 1.0f / 2.0f, 2.0f / 3.0f,
+  1.0f, 4.0f / 3.0f, 2.0f, 4.0f
+};
+// While strumming, the inversion jumps from one whole step to the next, so
+// every note is played at full level (no half-faded notes). With hysteresis.
+const bool kChordSnapInversionWhenStrumming = true;
+
+// The envelope knob (the MIX page of BLEND) sets the attack and the release together. Two curves, chosen at build
+// time with -DCHORD_SIZE_CURVE=0 or 1 (default 1).
+//   0 (glitch): the first version. 3 ms at the far left, so the left of the
+//               knob gives glitchy, very short notes.
+//   1 (pad):    the useful range of the knob starts at 10 o'clock and runs to
+//               3 o'clock, with a smooth change all along (no kink at noon).
+//               The far right is a little longer than 3 o'clock, for drones.
+// The numbers are knob values for set_attack() / set_release(): 0..1 maps to a
+// time constant of 1 ms .. 4 s, exponentially (0.445 = 40 ms, 0.62 = 170 ms,
+// 0.795 = 0.7 s, 0.882 = 1.5 s). Between the points the curve is a straight
+// line in that scale, so the times change by a constant factor per notch.
+#define CHORD_SIZE_GLITCH 0
+#define CHORD_SIZE_PAD 1
+#ifndef CHORD_SIZE_CURVE
+#define CHORD_SIZE_CURVE CHORD_SIZE_PAD
+#endif
+const int kChordSizeCurve = CHORD_SIZE_CURVE;
+
+// LPG mode: length of the attack of each ping, in seconds.
+const float kChordLPGAttackSeconds = 0.005f;
+// LPG mode: the knob position (0..1) where the decay becomes endless.
+const float kChordLPGDroneAt = 0.85f;
+
+// Chord mode: the auto-pan and chorus amount (the STEREO SPREAD page is the
+// inversion now). 0.7 = 2 o'clock on that scale.
+const float kChordFixedSpread = CHORD_FIXED_SPREAD;
+// LPG mode: output level, the same for the drone and the pings (the old
+// level was 1.0; if it distorts, bring this down).
+const float kChordLPGLevel = 1.4f;
+const int kChordSizePoints = 8;
+//   knob:             7 o'clock  10     11     12     2      3      4      5
+const float kChordSizeAt[kChordSizePoints] =
+    { 0.0f,  0.3f,    0.4f,   0.5f,   0.7f,   0.8f,   0.9f,   1.0f };
+//   release: 25 ms,   80 ms,  120 ms, 170 ms, 0.7 s,  1.5 s,  2 s,    2.5 s
+//   (the left of the knob was too short in the first version: 5 ms at 7)
+const float kChordSizeRelease[kChordSizePoints] =
+    { 0.388f, 0.528f, 0.577f, 0.620f, 0.795f, 0.882f, 0.915f, 0.947f };
+//   attack:  1 ms until noon, 6 ms at 2, 40 ms at 3, 0.25 s at 4, 1.5 s at 5
+const float kChordSizeAttack[kChordSizePoints] =
+    { 0.0f,   0.0f,   0.0f,   0.0f,   0.216f, 0.445f, 0.666f, 0.882f };
+
+inline float ChordSizeInterpolate(float size, const float* values) {
+  if (size <= kChordSizeAt[0]) return values[0];
+  for (int i = 1; i < kChordSizePoints; ++i) {
+    if (size <= kChordSizeAt[i]) {
+      const float t = (size - kChordSizeAt[i - 1]) /
+          (kChordSizeAt[i] - kChordSizeAt[i - 1]);
+      return values[i - 1] + (values[i] - values[i - 1]) * t;
+    }
+  }
+  return values[kChordSizePoints - 1];
+}
+
+// size: the SIZE knob, 0..1. Gives the knob values for set_attack/set_release.
+inline void ChordSizeToTimes(float size, float* attack, float* release) {
+  if (kChordSizeCurve == CHORD_SIZE_GLITCH) {
+    *release = size <= 0.5f ? 0.1325f + 1.023f * size
+                            : 0.644f + 0.598f * (size - 0.5f);
+    *attack = size <= 0.5f ? 0.0f : 1.834f * (size - 0.5f);
+  } else {
+    *release = ChordSizeInterpolate(size, kChordSizeRelease);
+    *attack = ChordSizeInterpolate(size, kChordSizeAttack);
+  }
+}
+// Output level of the chord mode. The chord engine is quiet next to other
+// modules, and Clouds ends every mode with a stage (SoftConvert) that halves
+// the level and soft-limits it, so there is plenty of room to raise it.
+// 1.0 = the old level; 1.8 is about +5 dB.
+const float kChordOutputGain = CHORD_OUTPUT_GAIN;
 // The point of the DENSITY knob where each voice hands over from the
 // divide-down (drawbar) sound to the wavetable. Slightly different per voice,
 // as in Plaits, so that the chord changes note by note.
@@ -98,7 +218,7 @@ inline float ChordExp2(float x) {
 }
 
 // MIDI note sounded by the chord root when PITCH is at noon and V/OCT is 0 V.
-const float kChordRootNote = 48.0f;  // C3
+const float kChordRootNote = CHORD_ROOT_NOTE;  // 48 = C3
 
 // ---------------------------------------------------------------------------
 // Two small helpers copied from newer versions of stmlib (polyblep.h and
@@ -554,6 +674,10 @@ class ChordSynth {
     chords_.Init();
     root_hz_ = 65.406f;
     inversion_ = 0.0f;
+    inversion_steps_ = 0.0f;
+    inversion_snapped_ = 0.0f;
+    ratio_index_ = 0;
+    strum_elapsed_ = 0;
     registration_ = 0.265f;  // "Full saw" until DENSITY takes it over.
     morph_lp_ = registration_;
     for (int i = 0; i < kChordNumVoices; ++i) wave_[i].Init();
@@ -580,6 +704,7 @@ class ChordSynth {
       voice_env_[i] = 0.0f;
       voice_attacking_[i] = false;
       voice_pending_[i] = 0;
+      voice_rank_[i] = 0;
     }
   }
 
@@ -591,8 +716,8 @@ class ChordSynth {
   void set_width(float x) { width_ = Clip(x); }
   // Used when CHORD_TEXTURE_MODE is STRUM / LPG (0..1 knob values).
   void set_strum(float x) { strum_ = Clip(x); }
-  // Time between two clock ticks, in seconds (0 = no clock). When it is set,
-  // the strum steps are one tick long, whatever the strum knob says.
+  // Time between two clock ticks, in seconds (0 = no clock). The strum steps
+  // are a ratio of it (see StrumStep); with no clock, 0.5 s is used.
   void set_clock_period(float seconds) { clock_period_ = seconds; }
   void set_lpg(float colour, float decay) {
     lpg_colour_ = Clip(colour);
@@ -602,10 +727,7 @@ class ChordSynth {
   // One step moves the lowest note of the chord up an octave, so 4 steps move
   // the whole chord up one octave. Plaits goes all the way to 20 steps (5
   // octaves), which is far too high for Clouds' 32 kHz; 8 steps = 2 octaves.
-  void set_inversion(float x) {
-    inversion_ = Clip(x) * (kChordInversionSteps /
-                            float(kChordNumNotes * kChordNumVoices));
-  }
+  void set_inversion(float x) { inversion_steps_ = Clip(x) * kChordInversionSteps; }
   void set_registration(float x) { registration_ = Clip(x); }
   // 0..1 knob values, mapped to 1 ms .. ~4 s.
   void set_attack(float x) { attack_ = Clip(x); }
@@ -652,6 +774,22 @@ class ChordSynth {
 
     float ratios[kChordNumVoices];
     float note_amplitudes[kChordNumVoices];
+    float inversion_steps = inversion_steps_;
+    if (kChordSnapInversionWhenStrumming &&
+        kChordTextureMode == CHORD_TEXTURE_STRUM &&
+        strum_ >= kChordStrumNoStrum) {
+      float d = inversion_steps - inversion_snapped_;
+      if (d > 0.6f || d < -0.6f) {
+        inversion_snapped_ = static_cast<float>(
+            static_cast<int>(inversion_steps + 0.5f));
+      }
+      inversion_steps = inversion_snapped_;
+    } else {
+      inversion_snapped_ = static_cast<float>(
+          static_cast<int>(inversion_steps + 0.5f));
+    }
+    inversion_ = inversion_steps *
+        (1.0f / float(kChordNumNotes * kChordNumVoices));
     int aux_mask = chords_.ComputeInversion(inversion_, ratios, note_amplitudes);
 
     if (kChordTextureMode == CHORD_TEXTURE_STRUM) {
@@ -756,20 +894,40 @@ class ChordSynth {
     return 1.0f - keep;
   }
 
+  // Time between two strummed notes, in samples (0 = no strum). See the zones
+  // at the top of the file.
+  float StrumStep() {
+    if (strum_ < kChordStrumNoStrum) return 0.0f;
+    if (strum_ < kChordStrumGuitarEnd) {
+      const float t = (strum_ - kChordStrumNoStrum) *
+          (1.0f / (kChordStrumGuitarEnd - kChordStrumNoStrum));
+      // 3 ms .. 25 ms (log2(25 / 3) = 3.059).
+      return 0.003f * ChordExp2(3.059f * t) * sample_rate_;
+    }
+    float f = (strum_ - kChordStrumRatiosStart) *
+        (float(kChordNumStrumRatios) / (1.0f - kChordStrumRatiosStart));
+    if (f < 0.0f) f = 0.0f;
+    // Stay on the current ratio until the knob is clearly in the next one.
+    if (f < float(ratio_index_) - 0.15f || f > float(ratio_index_) + 1.15f) {
+      ratio_index_ = static_cast<int>(f);
+      if (ratio_index_ > kChordNumStrumRatios - 1) {
+        ratio_index_ = kChordNumStrumRatios - 1;
+      }
+    }
+    const float period =
+        clock_period_ > 0.0f ? clock_period_ : kChordDefaultClockPeriod;
+    return kChordStrumRatios[ratio_index_] * period * sample_rate_;
+  }
+
   // STRUM mode: one attack/release envelope per voice, updated once per
   // block. On a trigger, voice v starts after (its rank by pitch) strum steps.
   void UpdateVoiceEnvelopes(size_t size, bool is_drone, bool triggered,
                             bool first_trigger, const float* ratios,
                             const float* note_amplitudes) {
     if (triggered) {
-      // Time between notes: nothing at the far left, about 20 ms at 9 o'clock,
-      // 120 ms at 2 o'clock, 0.36 s fully clockwise (exponential).
-      float ramp = strum_ * 12.5f;
-      if (ramp > 1.0f) ramp = 1.0f;
-      float step = ramp * 0.00908f * ChordExp2(5.32f * strum_) * sample_rate_;
-      const bool clocked = clock_period_ > 0.0f;
-      if (clocked) step = clock_period_ * sample_rate_;
-      const bool strumming = strum_ > 0.02f || clocked;
+      const float step = StrumStep();
+      const bool strumming = step > 0.0f;
+      strum_elapsed_ = 0;
       for (int v = 0; v < kChordNumVoices; ++v) {
         int rank = 0;
         if (note_amplitudes[v] > 0.01f) {
@@ -780,13 +938,20 @@ class ChordSynth {
             }
           }
         }
-        voice_pending_[v] = static_cast<int32_t>(rank * step);
+        // voice_pending_: 1 while the voice waits for its turn. It starts when
+        // the time since the trigger reaches (rank * the strum step), and the
+        // step is read again at every block, so turning the strum knob during
+        // a strum changes the spacing of the notes that have not played yet.
+        voice_rank_[v] = rank;
+        voice_pending_[v] = (rank > 0 && strumming) ? 1 : 0;
         if (rank > 0 && first_trigger && strumming) {
           voice_env_[v] = 0.0f;  // leave the drone, then strum in
         }
         if (voice_pending_[v] == 0) voice_attacking_[v] = true;
       }
     }
+    if (strum_elapsed_ < (1 << 30)) strum_elapsed_ += static_cast<int32_t>(size);
+    const float live_step = StrumStep();
     const float a_block = BlockCoefficient(Coefficient(attack_), size);
     const float r_block = BlockCoefficient(Coefficient(release_), size);
     const float d_block = BlockCoefficient(0.002f, size);
@@ -798,8 +963,8 @@ class ChordSynth {
         continue;
       }
       if (voice_pending_[v] > 0) {
-        voice_pending_[v] -= static_cast<int32_t>(size);
-        if (voice_pending_[v] <= 0) {
+        if (static_cast<float>(strum_elapsed_) >=
+            static_cast<float>(voice_rank_[v]) * live_step) {
           voice_pending_[v] = 0;
           voice_attacking_[v] = true;
         }
@@ -817,32 +982,52 @@ class ChordSynth {
   }
 
   // LPG mode: Plaits' "ping" low-pass gate on the whole chord, left and right.
-  // In drone it is bypassed (and held fully open so that the first trigger
-  // starts from the drone's level).
+  //   TEXTURE = cutoff of the low-pass filter: dark at the far left, open at
+  //             the far right. It works in drone mode (FREEZE) as a plain
+  //             low-pass filter, and in triggered mode it sets how far the
+  //             filter opens on each ping.
+  //   SIZE    = decay of the ping. From 3 o'clock to the far right the decay
+  //             gets longer and longer, and at the far right it never decays
+  //             (a drone that the trigger still re-opens).
   void ProcessLowPassGate(float* left, float* right, size_t size,
                           bool is_drone, bool triggered) {
+    // Cutoff, as a fraction of the sample rate: fully open (0.45) at the far
+    // right, and 5.5 octaves lower (about 160 Hz at 16 kHz) at the far left.
+    // The whole knob range is used at every sample rate.
+    const float cutoff = 0.45f * ChordExp2(-5.5f * (1.0f - lpg_colour_));
     if (is_drone) {
       lpg_envelope_.Reset(1.0f);
-      lpg_[0].Process(1.0f, 0.45f, 1.0f, left, size);
-      lpg_[1].Process(1.0f, 0.45f, 1.0f, right, size);
+      lpg_[0].Process(kChordLPGLevel, cutoff, 0.0f, left, size);
+      lpg_[1].Process(kChordLPGLevel, cutoff, 0.0f, right, size);
       return;
     }
-    const float hf = lpg_colour_;
     const float block_time = float(size) / sample_rate_;
+    // The decay range ends early: at kChordLPGDroneAt of the knob (about
+    // 2:30 pm) the ping never decays, and the knob does nothing more.
+    float decay = lpg_decay_ / kChordLPGDroneAt;
+    if (decay > 1.0f) decay = 1.0f;
+    // The shortest decay is about 0.2 s (it was 80 ms, too short to hear).
+    decay = 0.14f + 0.86f * decay;
     const float short_decay =
-        200.0f * block_time * ChordExp2(-8.0f * lpg_decay_);
+        200.0f * block_time * ChordExp2(-8.0f * decay);
     const float decay_tail =
-        20.0f * block_time * ChordExp2(-6.0f * lpg_decay_ + hf) - short_decay;
-    // Plaits: the attack lasts half a period of the note.
-    const float attack = 2.0f * root_hz_ * block_time;
+        20.0f * block_time * ChordExp2(-6.0f * decay) - short_decay;
+    // Last tenth of that range: scale the decay down to nothing.
+    float keep = (1.0f - decay) * 10.0f;
+    if (keep > 1.0f) keep = 1.0f;
+    // A soft attack (a hard one clicks).
+    const float attack = block_time / kChordLPGAttackSeconds;
     if (triggered) lpg_envelope_.Trigger();
-    lpg_envelope_.ProcessPing(attack, short_decay, decay_tail, hf);
-    float frequency = lpg_envelope_.frequency() * (48000.0f / sample_rate_);
-    if (frequency > 0.45f) frequency = 0.45f;
-    lpg_[0].Process(lpg_envelope_.gain(), frequency, lpg_envelope_.hf_bleed(),
-                    left, size);
-    lpg_[1].Process(lpg_envelope_.gain(), frequency, lpg_envelope_.hf_bleed(),
-                    right, size);
+    lpg_envelope_.ProcessPing(attack, short_decay * keep, decay_tail * keep,
+                              0.0f);
+    // The filter follows the ping, from half of the cutoff up to all of it.
+    float v = lpg_envelope_.gain();
+    v *= v;
+    v *= v;
+    const float frequency = cutoff * (0.5f + 0.5f * v);
+    const float g = lpg_envelope_.gain() * kChordLPGLevel;
+    lpg_[0].Process(g, frequency, 0.0f, left, size);
+    lpg_[1].Process(g, frequency, 0.0f, right, size);
   }
 
   // 0..1 -> time constant 1 ms .. 4 s (exponential), as a per-sample one-pole
@@ -884,6 +1069,9 @@ class ChordSynth {
 
   float root_hz_;
   float inversion_;
+  float inversion_steps_;
+  float inversion_snapped_;
+  int ratio_index_;
   float registration_;  // DENSITY: drawbars, then wavetable
   float morph_lp_;
   ChordWavetableOscillator wave_[kChordNumVoices];
@@ -906,6 +1094,8 @@ class ChordSynth {
   float voice_env_[kChordNumVoices];
   bool voice_attacking_[kChordNumVoices];
   int32_t voice_pending_[kChordNumVoices];
+  int32_t voice_rank_[kChordNumVoices];
+  int32_t strum_elapsed_;
 
   DISALLOW_COPY_AND_ASSIGN(ChordSynth);
 };
