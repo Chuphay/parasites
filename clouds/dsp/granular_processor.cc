@@ -175,6 +175,8 @@ void GranularProcessor::ProcessGranular(
         chord_synth_.set_strum(parameters_.texture);              // STRUM mode
         chord_synth_.set_lpg(parameters_.texture, parameters_.size);  // LPG mode
         chord_synth_.set_drone_hold(parameters_.freeze);
+        chord_synth_.set_clock_period(
+            kChordClockStrum ? chord_clock_.period_seconds() : 0.0f);
 
         float left[kChordMaxBlock];
         float right[kChordMaxBlock];
@@ -343,6 +345,10 @@ void GranularProcessor::Process(
   for (size_t i = 0; i < size; ++i) {
     in_[i].l = static_cast<float>(input[i].l) / 32768.0f;
     in_[i].r = static_cast<float>(input[i].r) / 32768.0f;
+  }
+  // The chord mode does not use the input as audio: look for a clock in it.
+  if (playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
+    chord_clock_.Process(in_, size);
   }
 
   if (num_channels_ == 1) {
@@ -644,6 +650,7 @@ void GranularProcessor::Prepare() {
           lut_sine_window_4096, 4096,
           num_channels_, resolution(), sr);
       chord_synth_.Init(sr);
+      chord_clock_.Init();
       chord_ensemble_.Init(allocator.Allocate<float>(1024), sr);
     } else if (playback_mode_ == PLAYBACK_MODE_RESONESTOR) {
       float* buf = (float*)buffer[0];

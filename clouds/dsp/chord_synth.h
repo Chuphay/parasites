@@ -570,6 +570,7 @@ class ChordSynth {
       pan_phase_[i] = 0.2f * float(i);  // spread over the cycle, never reset
     }
     strum_ = 0.0f;
+    clock_period_ = 0.0f;
     lpg_colour_ = 0.5f;
     lpg_decay_ = 0.5f;
     lpg_envelope_.Init();
@@ -590,6 +591,9 @@ class ChordSynth {
   void set_width(float x) { width_ = Clip(x); }
   // Used when CHORD_TEXTURE_MODE is STRUM / LPG (0..1 knob values).
   void set_strum(float x) { strum_ = Clip(x); }
+  // Time between two clock ticks, in seconds (0 = no clock). When it is set,
+  // the strum steps are one tick long, whatever the strum knob says.
+  void set_clock_period(float seconds) { clock_period_ = seconds; }
   void set_lpg(float colour, float decay) {
     lpg_colour_ = Clip(colour);
     lpg_decay_ = Clip(decay);
@@ -762,8 +766,10 @@ class ChordSynth {
       // 120 ms at 2 o'clock, 0.36 s fully clockwise (exponential).
       float ramp = strum_ * 12.5f;
       if (ramp > 1.0f) ramp = 1.0f;
-      const float step =
-          ramp * 0.00908f * ChordExp2(5.32f * strum_) * sample_rate_;
+      float step = ramp * 0.00908f * ChordExp2(5.32f * strum_) * sample_rate_;
+      const bool clocked = clock_period_ > 0.0f;
+      if (clocked) step = clock_period_ * sample_rate_;
+      const bool strumming = strum_ > 0.02f || clocked;
       for (int v = 0; v < kChordNumVoices; ++v) {
         int rank = 0;
         if (note_amplitudes[v] > 0.01f) {
@@ -775,7 +781,7 @@ class ChordSynth {
           }
         }
         voice_pending_[v] = static_cast<int32_t>(rank * step);
-        if (rank > 0 && first_trigger && strum_ > 0.02f) {
+        if (rank > 0 && first_trigger && strumming) {
           voice_env_[v] = 0.0f;  // leave the drone, then strum in
         }
         if (voice_pending_[v] == 0) voice_attacking_[v] = true;
@@ -892,6 +898,7 @@ class ChordSynth {
   float width_;
   float pan_phase_[kChordNumVoices];
   float strum_;
+  float clock_period_;
   float lpg_colour_;
   float lpg_decay_;
   ChordLPGEnvelope lpg_envelope_;

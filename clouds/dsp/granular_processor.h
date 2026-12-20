@@ -32,6 +32,7 @@
 #include "stmlib/stmlib.h"
 #include "stmlib/dsp/filter.h"
 
+#include "clouds/dsp/chord_clock.h"
 #include "clouds/dsp/chord_synth.h"
 #include "clouds/dsp/correlator.h"
 #include "clouds/dsp/frame.h"
@@ -191,6 +192,7 @@ class GranularProcessor {
   PhaseVocoder phase_vocoder_;
   ChordSynth chord_synth_;
   ChordEnsemble chord_ensemble_;
+  ChordClock chord_clock_;
   
   Diffuser diffuser_;
   Reverb reverb_;
