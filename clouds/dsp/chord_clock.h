@@ -24,7 +24,10 @@ namespace clouds {
 // true: the strum steps follow the clock found on the input, whenever there is
 // one (each strummed note lands on a clock tick). The strum knob is used when
 // there is none.
-const bool kChordClockStrum = true;
+#ifndef CHORD_CLOCK_FOLLOW
+#define CHORD_CLOCK_FOLLOW 1
+#endif
+const bool kChordClockStrum = (CHORD_CLOCK_FOLLOW != 0);
 
 class ChordClock {
  public:
