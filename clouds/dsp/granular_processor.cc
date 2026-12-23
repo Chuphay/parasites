@@ -207,14 +207,6 @@ void GranularProcessor::ProcessGranular(
           output[k].l *= spread_gain * kChordOutputGain;
           output[k].r *= spread_gain * kChordOutputGain;
         }
-
-        // Delay, in time with the clock on the input. FEEDBACK page of BLEND:
-        // fully counter-clockwise it is off; the echo level and the number of
-        // repeats grow together as the knob goes up.
-        chord_delay_.set_amount(parameters_.feedback);
-        chord_delay_.set_clock_period(
-            kChordClockStrum ? chord_clock_.period_seconds() : 0.0f);
-        chord_delay_.Process(output, size);
       }
       break;
 
@@ -441,7 +433,7 @@ void GranularProcessor::Process(
   if (playback_mode_ == PLAYBACK_MODE_LOOPING_DELAY ||
       playback_mode_ == PLAYBACK_MODE_STRETCH ||
       (playback_mode_ == PLAYBACK_MODE_SPECTRAL &&
-       kChordTextureMode != CHORD_TEXTURE_LPG)) {
+       !kChordLPGActive)) {
     float cutoff = parameters_.texture;
     float lp_cutoff = 0.5f * SemitonesToRatio(
         (cutoff < 0.5f ? cutoff - 0.5f : 0.0f) * 216.0f);
@@ -467,6 +459,18 @@ void GranularProcessor::Process(
         &out_[0].r, &out_[0].r, size, 2);
   }
   
+  // Chord mode: the delay, after the filter (so that moving the filter is
+  // heard in the echoes, also on a held drone), in time with the clock on the
+  // input. FEEDBACK page of BLEND: fully counter-clockwise it is off; the echo
+  // level and the number of repeats grow together as the knob goes up.
+  // This runs at the full 32 kHz, also in the low-fi modes.
+  if (playback_mode_ == PLAYBACK_MODE_SPECTRAL) {
+    chord_delay_.set_amount(parameters_.feedback);
+    chord_delay_.set_clock_period(
+        kChordClockStrum ? chord_clock_.period_seconds() : 0.0f);
+    chord_delay_.Process(out_, size);
+  }
+
   // This is what is fed back. Reverb is not fed back.
   copy(&out_[0], &out_[size], &fb_[0]);
 
@@ -667,7 +671,7 @@ void GranularProcessor::Prepare() {
       chord_synth_.Init(sr);
       chord_clock_.Init();
       chord_ensemble_.Init(allocator.Allocate<float>(1024), sr);
-      // The delay lives in the sample buffers, which chord mode does not use
+      // The delay (it runs at 32 kHz, after the filter) lives in the sample buffers, which chord mode does not use
       // (the phase vocoder above was initialised there, but never runs).
       // Stereo: one buffer per side. Mono: the one big buffer, in two halves.
       {
@@ -681,7 +685,7 @@ void GranularProcessor::Prepare() {
           delay_length = buffer_size[0] / 2;
           delay_right = static_cast<int16_t*>(buffer[1]);
         }
-        chord_delay_.Init(delay_left, delay_right, delay_length, sr);
+        chord_delay_.Init(delay_left, delay_right, delay_length, 32000.0f);
       }
     } else if (playback_mode_ == PLAYBACK_MODE_RESONESTOR) {
       float* buf = (float*)buffer[0];

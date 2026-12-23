@@ -31,6 +31,12 @@ const bool kChordDelayPingPong = (CHORD_DELAY_PING_PONG != 0);
 const float kChordDelayMaxFeedback = 0.7f;
 // The echoes are stored with this much headroom: float 1.0 = 16384.
 const float kChordDelayScale = 16384.0f;
+// The delay time never changes faster than this many samples per sample, which
+// bounds the pitch bend of the echoes (0.05 = at most 5%, under a semitone).
+// An exponential glide to a new clock reaches speeds of several hundred
+// percent for a 10% change of tempo, and every wrong reading of the clock then
+// sounded like a laser ("zap").
+const float kChordDelayMaxSlew = 0.05f;
 
 class ChordDelay {
  public:
@@ -92,8 +98,11 @@ class ChordDelay {
       return;
     }
     for (size_t i = 0; i < size; ++i) {
-      // About a 50 ms glide towards the new time.
-      time_ += (target_ - time_) * (1.0f / (0.05f * sample_rate_));
+      // A glide towards the new time, with a speed limit.
+      float step = (target_ - time_) * (1.0f / (0.05f * sample_rate_));
+      if (step > kChordDelayMaxSlew) step = kChordDelayMaxSlew;
+      if (step < -kChordDelayMaxSlew) step = -kChordDelayMaxSlew;
+      time_ += step;
       float read_pos = float(write_) - time_;
       if (read_pos < 0.0f) read_pos += float(length_);
       size_t i0 = static_cast<size_t>(read_pos);

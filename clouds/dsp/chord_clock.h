@@ -45,6 +45,13 @@ class ChordClock {
   static const uint32_t kMaxGap = 4 * 32000;
   // Gaps shorter than this (40 ms, as in Peaks) are averaged, not predicted.
   static const uint32_t kShortGap = 1280;
+  // An edge must also be at least this fraction of the height of the edges
+  // seen lately (the height decays by about half per second, so a lower input
+  // level is accepted after a moment). The noise grows with the input level,
+  // just as the clock does, and a fixed threshold alone then finds false edges
+  // in the noise as the level goes up.
+  static constexpr float kRelativeThreshold = 0.3f;
+  static constexpr float kHeightDecay = 0.99998f;
 
   void Init() {
     for (int i = 0; i < kLookBack; ++i) {
@@ -52,6 +59,7 @@ class ChordClock {
       history_r_[i] = 0.0f;
     }
     primed_ = false;
+    height_ = 0.0f;
     position_ = 0;
     armed_ = true;
     hold_off_ = 0;
@@ -73,6 +81,8 @@ class ChordClock {
         primed_ = true;
       }
       if (counter_ < kMaxGap) ++counter_;
+      height_ *= kHeightDecay;
+      if (height_ < 1.0e-6f) height_ = 0.0f;
       if (hold_off_) --hold_off_;
 
       // The strongest rise over the last kLookBack samples, on either channel.
@@ -84,14 +94,24 @@ class ChordClock {
       history_r_[position_] = r;
       position_ = (position_ + 1) % kLookBack;
       const float rise = rise_l > rise_r ? rise_l : rise_r;
+      // The strongest fall: the end of a gate. Whatever rings or recovers just
+      // after it is not a clock edge, so the dead time starts again here.
+      const float fall = -(rise_l < rise_r ? rise_l : rise_r);
 
+      const float relative = kRelativeThreshold * height_;
+      const float needed = relative > kThreshold ? relative : kThreshold;
       if (rise < 0.25f * kThreshold) {
         armed_ = true;  // the edge is over
-      } else if (rise > kThreshold && armed_ && hold_off_ == 0) {
+      } else if (rise > needed && armed_ && hold_off_ == 0) {
         armed_ = false;
         hold_off_ = kHoldOff;
         OnEdge();
       }
+      if (fall > needed) hold_off_ = kHoldOff;
+      // Learn the height of the biggest rises (real edges), also while a
+      // false edge's dead time is running, so that a real edge always teaches
+      // the detector what to ignore.
+      if (rise > height_) height_ = rise;
     }
   }
 
@@ -122,6 +142,7 @@ class ChordClock {
 
   float history_[kLookBack];
   float history_r_[kLookBack];
+  float height_;
   bool primed_;
   int position_;
   bool armed_;

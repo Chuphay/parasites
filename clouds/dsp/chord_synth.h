@@ -39,13 +39,16 @@
 #define CHORD_TEXTURE_FILTER 0
 #define CHORD_TEXTURE_STRUM 1
 #define CHORD_TEXTURE_LPG 2
+#define CHORD_TEXTURE_STRUM_LPG 3
 // ---------------------------------------------------------------------------
 // BUILD FLAGS. Each can be set on the make line, e.g.
 //   CPPFLAGS="... -DCHORD_DELAY_RATIO=1.0f -DCHORD_FIXED_SPREAD=0.3f"
 // Without a flag, the default below is used (the default build is the one
 // described in CHORD_MODE.md).
-//   CHORD_TEXTURE_MODE   1 = strum (default), 0 = no strum, a global envelope
-//                        instead; 2 = low-pass gate (not maintained)
+//   CHORD_TEXTURE_MODE   1 = strum, DJ filter (default); 0 = no strum, a global
+//                        envelope instead; 2 = low-pass gate pluck (not
+//                        maintained); 3 = strum with the low-pass gate filter
+//                        in place of the DJ filter
 //   CHORD_SIZE_CURVE     1 = pad envelope curve (default), 0 = the first, glitchy one
 //   CHORD_FIXED_SPREAD   pan + chorus amount, 0..1 (0.7 = 2 o'clock), default 0.7
 //   CHORD_DELAY_RATIO    delay time as a fraction of the clock gap, default
@@ -78,6 +81,17 @@ const int kChordNumHarmonics = 3;
 const int kChordMaxBlock = 16;
 const float kChordInversionSteps = 8.0f;
 const int kChordTextureMode = CHORD_TEXTURE_MODE;
+// Strum (one envelope per voice) in modes 1 and 3. Low-pass gate filter in
+// modes 2 and 3. Mode 3 is the strum build with the DJ filter replaced by the
+// low-pass gate's filter: TEXTURE is its cutoff (on a drone it is a plain
+// low-pass filter), and each trigger opens it and lets it close again, over a
+// time set by the MIX page (the same knob as the release). The amplitude
+// stays with the voice envelopes. Mode 2 is the old "pluck": the gate itself
+// shapes the level.
+const bool kChordStrumActive = (kChordTextureMode == CHORD_TEXTURE_STRUM ||
+                                kChordTextureMode == CHORD_TEXTURE_STRUM_LPG);
+const bool kChordLPGActive = (kChordTextureMode == CHORD_TEXTURE_LPG ||
+                              kChordTextureMode == CHORD_TEXTURE_STRUM_LPG);
 // false: a trigger always plays a full attack-release cycle, whatever the
 // length of the gate. true: the sound holds while the gate is high (use it
 // with a keyboard or long gates).
@@ -106,6 +120,14 @@ const float kChordStrumRatios[kChordNumStrumRatios] = {
 // While strumming, the inversion jumps from one whole step to the next, so
 // every note is played at full level (no half-faded notes). With hysteresis.
 const bool kChordSnapInversionWhenStrumming = true;
+// A strum waits until the inversion has been still for this long (seconds),
+// but never longer than the maximum (seconds since the trigger). A gate on the
+// BLEND CV moves the inversion across several steps right after the trigger,
+// and a strum that follows the chord while it moves plays notes that are
+// gone a few milliseconds later. When the inversion does not move there is no
+// wait.
+const float kChordStrumSettleSeconds = 0.012f;
+const float kChordStrumMaxWaitSeconds = 0.06f;
 
 // The envelope knob (the MIX page of BLEND) sets the attack and the release together. Two curves, chosen at build
 // time with -DCHORD_SIZE_CURVE=0 or 1 (default 1).
@@ -678,6 +700,8 @@ class ChordSynth {
     inversion_snapped_ = 0.0f;
     ratio_index_ = 0;
     strum_elapsed_ = 0;
+    settle_last_ = 0.0f;
+    settle_count_ = 1 << 30;
     registration_ = 0.265f;  // "Full saw" until DENSITY takes it over.
     morph_lp_ = registration_;
     for (int i = 0; i < kChordNumVoices; ++i) wave_[i].Init();
@@ -704,7 +728,6 @@ class ChordSynth {
       voice_env_[i] = 0.0f;
       voice_attacking_[i] = false;
       voice_pending_[i] = 0;
-      voice_rank_[i] = 0;
     }
   }
 
@@ -776,7 +799,7 @@ class ChordSynth {
     float note_amplitudes[kChordNumVoices];
     float inversion_steps = inversion_steps_;
     if (kChordSnapInversionWhenStrumming &&
-        kChordTextureMode == CHORD_TEXTURE_STRUM &&
+        kChordStrumActive &&
         strum_ >= kChordStrumNoStrum) {
       float d = inversion_steps - inversion_snapped_;
       if (d > 0.6f || d < -0.6f) {
@@ -792,9 +815,18 @@ class ChordSynth {
         (1.0f / float(kChordNumNotes * kChordNumVoices));
     int aux_mask = chords_.ComputeInversion(inversion_, ratios, note_amplitudes);
 
-    if (kChordTextureMode == CHORD_TEXTURE_STRUM) {
-      UpdateVoiceEnvelopes(size, is_drone, triggered, first_trigger, ratios,
-                           note_amplitudes);
+    if (kChordStrumActive) {
+      if (inversion_steps != settle_last_) {
+        settle_last_ = inversion_steps;
+        settle_count_ = 0;
+      } else if (settle_count_ < (1 << 30)) {
+        settle_count_ += static_cast<int32_t>(size);
+      }
+      const bool settled =
+          settle_count_ >= static_cast<int32_t>(kChordStrumSettleSeconds *
+                                                sample_rate_);
+      UpdateVoiceEnvelopes(size, is_drone, triggered, first_trigger, settled,
+                           ratios, note_amplitudes);
     }
 
     // Plaits detunes slightly flat; keep that. The factor 4 undoes Plaits'
@@ -803,7 +835,7 @@ class ChordSynth {
     float voice_gain[kChordNumVoices];
     for (int v = 0; v < kChordNumVoices; ++v) {
       voice_gain[v] =
-          (kChordTextureMode == CHORD_TEXTURE_STRUM) ? voice_env_[v] : 1.0f;
+          kChordStrumActive ? voice_env_[v] : 1.0f;
     }
     for (int note = 0; note < kChordNumVoices; ++note) {
       (void)aux_mask;
@@ -878,7 +910,7 @@ class ChordSynth {
       right[i] = r * env_;
     }
 
-    if (kChordTextureMode == CHORD_TEXTURE_LPG) {
+    if (kChordLPGActive) {
       ProcessLowPassGate(left, right, size, is_drone, triggered);
     }
   }
@@ -922,36 +954,44 @@ class ChordSynth {
   // STRUM mode: one attack/release envelope per voice, updated once per
   // block. On a trigger, voice v starts after (its rank by pitch) strum steps.
   void UpdateVoiceEnvelopes(size_t size, bool is_drone, bool triggered,
-                            bool first_trigger, const float* ratios,
+                            bool first_trigger, bool inversion_settled,
+                            const float* ratios,
                             const float* note_amplitudes) {
     if (triggered) {
       const float step = StrumStep();
       const bool strumming = step > 0.0f;
       strum_elapsed_ = 0;
       for (int v = 0; v < kChordNumVoices; ++v) {
-        int rank = 0;
-        if (note_amplitudes[v] > 0.01f) {
-          for (int u = 0; u < kChordNumVoices; ++u) {
-            if (u != v && note_amplitudes[u] > 0.01f &&
-                (ratios[u] < ratios[v] || (ratios[u] == ratios[v] && u < v))) {
-              ++rank;
+        // voice_pending_: 1 while the voice waits for its turn in the strum.
+        // Every voice waits, also the ones that are not in the chord right now:
+        // the inversion may bring them in a moment later (a gate on the BLEND
+        // CV moves the inversion just after the trigger), and a voice that
+        // is cut from the chord in the meantime must not leave a hole.
+        voice_pending_[v] = strumming ? 1 : 0;
+        if (!strumming) voice_attacking_[v] = true;
+        if (first_trigger && strumming) {
+          int rank = 0;
+          if (note_amplitudes[v] > 0.01f) {
+            for (int u = 0; u < kChordNumVoices; ++u) {
+              if (u != v && note_amplitudes[u] > 0.01f &&
+                  (ratios[u] < ratios[v] ||
+                   (ratios[u] == ratios[v] && u < v))) {
+                ++rank;
+              }
             }
           }
+          if (rank > 0) voice_env_[v] = 0.0f;  // leave the drone, strum in
         }
-        // voice_pending_: 1 while the voice waits for its turn. It starts when
-        // the time since the trigger reaches (rank * the strum step), and the
-        // step is read again at every block, so turning the strum knob during
-        // a strum changes the spacing of the notes that have not played yet.
-        voice_rank_[v] = rank;
-        voice_pending_[v] = (rank > 0 && strumming) ? 1 : 0;
-        if (rank > 0 && first_trigger && strumming) {
-          voice_env_[v] = 0.0f;  // leave the drone, then strum in
-        }
-        if (voice_pending_[v] == 0) voice_attacking_[v] = true;
       }
     }
     if (strum_elapsed_ < (1 << 30)) strum_elapsed_ += static_cast<int32_t>(size);
     const float live_step = StrumStep();
+    // The strum does not start while the inversion is still moving, up to a
+    // maximum wait.
+    const bool strum_may_start =
+        inversion_settled ||
+        static_cast<float>(strum_elapsed_) >=
+            kChordStrumMaxWaitSeconds * sample_rate_;
     const float a_block = BlockCoefficient(Coefficient(attack_), size);
     const float r_block = BlockCoefficient(Coefficient(release_), size);
     const float d_block = BlockCoefficient(0.002f, size);
@@ -963,10 +1003,30 @@ class ChordSynth {
         continue;
       }
       if (voice_pending_[v] > 0) {
-        if (static_cast<float>(strum_elapsed_) >=
-            static_cast<float>(voice_rank_[v]) * live_step) {
+        // The turn of a voice comes from the chord as it is NOW: its rank is
+        // the number of voices in the chord that are lower than it, and the
+        // time between the notes is read at every block. So the strum follows
+        // the knob and the inversion while it runs. A voice that is not in the
+        // chord just waits (and is dropped when the strum is over).
+        if (note_amplitudes[v] > 0.01f && strum_may_start) {
+          int rank = 0;
+          for (int u = 0; u < kChordNumVoices; ++u) {
+            if (u != v && note_amplitudes[u] > 0.01f &&
+                (ratios[u] < ratios[v] || (ratios[u] == ratios[v] && u < v))) {
+              ++rank;
+            }
+          }
+          if (static_cast<float>(strum_elapsed_) >=
+              static_cast<float>(rank) * live_step) {
+            voice_pending_[v] = 0;
+            voice_attacking_[v] = true;
+          }
+        }
+        if (voice_pending_[v] > 0 &&
+            static_cast<float>(strum_elapsed_) >=
+                static_cast<float>(kChordNumVoices + 1) * live_step +
+                    kChordStrumMaxWaitSeconds * sample_rate_ * 2.0f) {
           voice_pending_[v] = 0;
-          voice_attacking_[v] = true;
         }
       }
       if (voice_attacking_[v]) {
@@ -995,10 +1055,13 @@ class ChordSynth {
     // right, and 5.5 octaves lower (about 160 Hz at 16 kHz) at the far left.
     // The whole knob range is used at every sample rate.
     const float cutoff = 0.45f * ChordExp2(-5.5f * (1.0f - lpg_colour_));
+    // Mode 3: the voice envelopes shape the level, the gate only the filter.
+    const float level =
+        (kChordTextureMode == CHORD_TEXTURE_STRUM_LPG) ? 1.0f : kChordLPGLevel;
     if (is_drone) {
       lpg_envelope_.Reset(1.0f);
-      lpg_[0].Process(kChordLPGLevel, cutoff, 0.0f, left, size);
-      lpg_[1].Process(kChordLPGLevel, cutoff, 0.0f, right, size);
+      lpg_[0].Process(level, cutoff, 0.0f, left, size);
+      lpg_[1].Process(level, cutoff, 0.0f, right, size);
       return;
     }
     const float block_time = float(size) / sample_rate_;
@@ -1025,7 +1088,8 @@ class ChordSynth {
     v *= v;
     v *= v;
     const float frequency = cutoff * (0.5f + 0.5f * v);
-    const float g = lpg_envelope_.gain() * kChordLPGLevel;
+    const float g = (kChordTextureMode == CHORD_TEXTURE_STRUM_LPG)
+        ? 1.0f : lpg_envelope_.gain() * level;
     lpg_[0].Process(g, frequency, 0.0f, left, size);
     lpg_[1].Process(g, frequency, 0.0f, right, size);
   }
@@ -1094,8 +1158,9 @@ class ChordSynth {
   float voice_env_[kChordNumVoices];
   bool voice_attacking_[kChordNumVoices];
   int32_t voice_pending_[kChordNumVoices];
-  int32_t voice_rank_[kChordNumVoices];
   int32_t strum_elapsed_;
+  float settle_last_;
+  int32_t settle_count_;
 
   DISALLOW_COPY_AND_ASSIGN(ChordSynth);
 };
