@@ -322,6 +322,22 @@ void GranularProcessor::ProcessGranular(
     }
     break;
 
+    case PLAYBACK_MODE_WARP:
+      {
+        // Warp 1: hello world. A plain 220 Hz saw, nothing else. The buffer,
+        // blend, filter and reverb stages around it are the stock ones.
+        static float warp_phase = 0.0f;
+        const float warp_step = 220.0f / sample_rate();
+        for (size_t i = 0; i < size; ++i) {
+          warp_phase += warp_step;
+          if (warp_phase >= 1.0f) warp_phase -= 1.0f;
+          const float v = (2.0f * warp_phase - 1.0f) * 0.2f;
+          output[i].l = v;
+          output[i].r = v;
+        }
+      }
+      break;
+
     default:
       break;
   }

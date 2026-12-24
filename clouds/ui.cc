@@ -171,6 +171,10 @@ void Ui::PaintLeds() {
         leds_.set_status(processor_->playback_mode(),
                          128 + (fade >> 1),
                          255 - (fade >> 1));
+      } else if (processor_->playback_mode() == PLAYBACK_MODE_WARP) {
+        // Warp: LEDs 1 and 2, [1,1,0,0].
+        for (int i=0; i<2; i++)
+          leds_.set_status(i, 128 + (fade >> 1), 255 - (fade >> 1));
       } else {
         for (int i=0; i<4; i++)
           leds_.set_status(i, 128 + (fade >> 1), 255 - (fade >> 1));
