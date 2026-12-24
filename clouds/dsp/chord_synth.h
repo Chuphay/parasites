@@ -127,6 +127,11 @@ const bool kChordSnapInversionWhenStrumming = true;
 // gone a few milliseconds later. When the inversion does not move there is no
 // wait.
 const float kChordStrumSettleSeconds = 0.012f;
+// The level of each voice follows the chord (inversion, snapped steps, a gate
+// on the BLEND CV) through a short one-pole smoother: a voice that leaves the
+// chord fades out in a few milliseconds instead of being cut, and keeps its
+// old pitch while it does so. 0 = off.
+const float kChordAmpSmoothSeconds = 0.005f;
 const float kChordStrumMaxWaitSeconds = 0.06f;
 
 // The envelope knob (the MIX page of BLEND) sets the attack and the release together. Two curves, chosen at build
@@ -726,6 +731,8 @@ class ChordSynth {
     lpg_[1].Init();
     for (int i = 0; i < kChordNumVoices; ++i) {
       voice_env_[i] = 0.0f;
+      amp_smooth_[i] = 0.0f;
+      ratio_held_[i] = 1.0f;
       voice_attacking_[i] = false;
       voice_pending_[i] = 0;
     }
@@ -837,9 +844,23 @@ class ChordSynth {
       voice_gain[v] =
           kChordStrumActive ? voice_env_[v] : 1.0f;
     }
+    const float amp_smooth =
+        kChordAmpSmoothSeconds > 0.0f
+            ? 1.0f - ChordExp2(-1.442695f * float(size) /
+                               (kChordAmpSmoothSeconds * sample_rate_))
+            : 1.0f;
     for (int note = 0; note < kChordNumVoices; ++note) {
       (void)aux_mask;
-      float note_f0 = f0 * ratios[note];
+      // An audible voice always plays its current pitch. A voice that has just
+      // left the chord keeps the pitch it had while its level fades out.
+      if (note_amplitudes[note] > 0.01f) ratio_held_[note] = ratios[note];
+      const float note_ratio = ratio_held_[note];
+      amp_smooth_[note] += amp_smooth * (note_amplitudes[note] - amp_smooth_[note]);
+      if (amp_smooth_[note] < 1.0e-5f && note_amplitudes[note] == 0.0f) {
+        amp_smooth_[note] = 0.0f;
+      }
+      const float note_amp = amp_smooth_[note];
+      float note_f0 = f0 * note_ratio;
       // Fold notes that would be too high down by octaves, so that high
       // inversions (and high roots) wrap around instead of fading to silence.
       // 0.09 = about 2.9 kHz at 32 kHz.
@@ -861,13 +882,13 @@ class ChordSynth {
         if (wave_amount > 0.0f) {
           wave_[note].Render(
               note_f0 * 1.004f,
-              note_amplitudes[note] * wave_amount * voice_gain[note],
+              note_amp * wave_amount * voice_gain[note],
               waveform, voice_buffer, size);
         }
         if (wave_amount < 1.0f) {
           voice_[note].Render(
               note_f0, harmonics,
-              note_amplitudes[note] * gain * (1.0f - wave_amount) *
+              note_amp * gain * (1.0f - wave_amount) *
                   voice_gain[note],
               voice_buffer, size);
         }
@@ -1156,6 +1177,8 @@ class ChordSynth {
   ChordLPGEnvelope lpg_envelope_;
   ChordLowPassGate lpg_[2];
   float voice_env_[kChordNumVoices];
+  float amp_smooth_[kChordNumVoices];
+  float ratio_held_[kChordNumVoices];
   bool voice_attacking_[kChordNumVoices];
   int32_t voice_pending_[kChordNumVoices];
   int32_t strum_elapsed_;
