@@ -162,6 +162,11 @@ void Ui::PaintLeds() {
     case UI_MODE_BLENDING:
       leds_.set_status(cv_scaler_->blend_parameter(), 0, 255);
       break;
+
+    case UI_MODE_WARP_SHAPE:
+      // LED 1..4: off, sine, triangle, saw.
+      leds_.set_status(processor_->warp_shape(), 0, 255);
+      break;
       
     case UI_MODE_PLAYBACK_MODE:
       if (blink) {
@@ -175,6 +180,10 @@ void Ui::PaintLeds() {
         // Warp: LEDs 1 and 2, [1,1,0,0].
         for (int i=0; i<2; i++)
           leds_.set_status(i, 128 + (fade >> 1), 255 - (fade >> 1));
+      } else if (processor_->playback_mode() == PLAYBACK_MODE_WARP_B) {
+        // Warp, other oversampling: LEDs 1 and 4, [1,0,0,1].
+        leds_.set_status(0, 128 + (fade >> 1), 255 - (fade >> 1));
+        leds_.set_status(3, 128 + (fade >> 1), 255 - (fade >> 1));
       } else {
         for (int i=0; i<4; i++)
           leds_.set_status(i, 128 + (fade >> 1), 255 - (fade >> 1));
@@ -224,6 +233,9 @@ void Ui::PaintLeds() {
   if (processor_->reversed()) {
     freeze ^= flash;
   }
+  if (processor_->warp_active()) {
+    freeze = switches_.pressed(SWITCH_FREEZE);  // lit while it is held
+  }
   leds_.set_freeze(freeze);
   if (processor_->bypass()) {
     leds_.PaintBar(lut_db[meter_->peak() >> 7]);
@@ -238,6 +250,18 @@ void Ui::FlushEvents() {
 }
 
 void Ui::OnSwitchPressed(const Event& e) {
+  // Warp mode: FREEZE is a momentary button. The first press only shows
+  // which oscillator waveform is selected (on the input LEDs, for a moment);
+  // the presses after that, while the LEDs are still showing it, step to the
+  // next one.
+  if (e.control_id == SWITCH_FREEZE &&
+      processor_->warp_active()) {
+    if (mode_ == UI_MODE_WARP_SHAPE) {
+      processor_->WarpNextShape();
+    }
+    mode_ = UI_MODE_WARP_SHAPE;
+    return;
+  }
   // double press -> feature switch mode
   if ((e.control_id == SWITCH_MODE && switches_.pressed_immediate(SWITCH_WRITE)) ||
       (e.control_id == SWITCH_WRITE && switches_.pressed_immediate(SWITCH_MODE))) {
@@ -276,7 +300,9 @@ void Ui::OnSwitchReleased(const Event& e) {
 
   switch (e.control_id) {
     case SWITCH_FREEZE:
-      if (e.data >= kVeryLongPressDuration) {
+      if (processor_->warp_active()) {
+        // Handled when the button is pressed.
+      } else if (e.data >= kVeryLongPressDuration) {
       } else if (e.data >= kLongPressDuration) {
         processor_->ToggleReverse();
       } else {
@@ -389,7 +415,7 @@ void Ui::DoEvents() {
     if (mode_ == UI_MODE_BLENDING || mode_ == UI_MODE_QUALITY ||
         mode_ == UI_MODE_PLAYBACK_MODE || mode_ == UI_MODE_SAVE ||
         mode_ == UI_MODE_LOAD || mode_ == UI_MODE_BLEND_METER ||
-        mode_ == UI_MODE_SPLASH) {
+        mode_ == UI_MODE_WARP_SHAPE || mode_ == UI_MODE_SPLASH) {
       mode_ = UI_MODE_VU_METER;
     }
   }

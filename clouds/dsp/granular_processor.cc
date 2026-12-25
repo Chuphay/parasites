@@ -39,6 +39,12 @@
 
 namespace clouds {
 
+// MIDI note of the Warp oscillator when PITCH is at 12 o'clock (C3).
+#ifndef WARP_ROOT_NOTE
+#define WARP_ROOT_NOTE 48
+#endif
+static const float kWarpRootNote = static_cast<float>(WARP_ROOT_NOTE);
+
 using namespace std;
 using namespace stmlib;
 
@@ -51,6 +57,11 @@ void GranularProcessor::Init(
   buffer_size_[1] = small_buffer_size;
   
   num_channels_ = 2;
+  warp_.Init();
+  warp_shape_ = WARP_SHAPE_SAW;
+  warp_previous_freeze_ = false;
+  warp_button_steps_ = 0;
+  warp_steps_seen_ = 0;
   low_fidelity_ = false;
   bypass_ = false;
   
@@ -70,6 +81,32 @@ void GranularProcessor::ResetFilters() {
     lp_filter_[i].Init();
     hp_filter_[i].Init();
   }
+}
+
+// Warp mode: the cross-modulation core of Warps. The input (left) is the
+// modulator, the internal oscillator is the carrier.
+//   POSITION = algorithm (cross-modulation, then FM at the far end),
+//   SIZE = timbre (or FM depth), PITCH + V/OCT = oscillator.
+//   FREEZE button: next waveform (off, sine, triangle, saw), see
+//   Ui::OnSwitchPressed. A gate on the FREEZE jack steps it too.
+template<class Engine>
+void GranularProcessor::ProcessWarp(
+    Engine* engine, FloatFrame* input, FloatFrame* output, size_t size) {
+  const uint32_t steps = warp_button_steps_;
+  while (warp_steps_seen_ != steps) {
+    ++warp_steps_seen_;
+    warp_shape_ = static_cast<WarpShape>((warp_shape_ + 1) % WARP_SHAPE_LAST);
+  }
+  if (parameters_.freeze && !warp_previous_freeze_) {
+    warp_shape_ = static_cast<WarpShape>((warp_shape_ + 1) % WARP_SHAPE_LAST);
+  }
+  warp_previous_freeze_ = parameters_.freeze;
+  WarpParameters wp;
+  wp.algorithm = parameters_.position;
+  wp.timbre = parameters_.size;
+  wp.note = kWarpRootNote + parameters_.pitch;
+  wp.shape = warp_shape_;
+  engine->Process(wp, sample_rate(), input, output, size);
 }
 
 void GranularProcessor::ProcessGranular(
@@ -323,19 +360,11 @@ void GranularProcessor::ProcessGranular(
     break;
 
     case PLAYBACK_MODE_WARP:
-      {
-        // Warp 1: hello world. A plain 220 Hz saw, nothing else. The buffer,
-        // blend, filter and reverb stages around it are the stock ones.
-        static float warp_phase = 0.0f;
-        const float warp_step = 220.0f / sample_rate();
-        for (size_t i = 0; i < size; ++i) {
-          warp_phase += warp_step;
-          if (warp_phase >= 1.0f) warp_phase -= 1.0f;
-          const float v = (2.0f * warp_phase - 1.0f) * 0.2f;
-          output[i].l = v;
-          output[i].r = v;
-        }
-      }
+      ProcessWarp(&warp_, input, output, size);
+      break;
+
+    case PLAYBACK_MODE_WARP_B:
+      ProcessWarp(&warp_b_, input, output, size);
       break;
 
     default:
@@ -495,7 +524,9 @@ void GranularProcessor::Process(
   if (playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
     // Chord mode is always 100% wet: the MIX page is the envelope.
     const float dry_wet_target =
-        (playback_mode_ == PLAYBACK_MODE_SPECTRAL)
+        (playback_mode_ == PLAYBACK_MODE_SPECTRAL ||
+         playback_mode_ == PLAYBACK_MODE_WARP ||
+         playback_mode_ == PLAYBACK_MODE_WARP_B)
             ? 0.999f : parameters_.dry_wet;
     ParameterInterpolator dry_wet_mod(&dry_wet_, dry_wet_target, size);
     for (size_t i = 0; i < size; ++i) {
@@ -614,6 +645,17 @@ bool GranularProcessor::LoadPersistentData(const uint32_t* data) {
 
 void GranularProcessor::Prepare() {
   bool playback_mode_changed = previous_playback_mode_ != playback_mode_;
+  if (warp_active() &&
+      (playback_mode_changed || reset_buffers_)) {
+    if (playback_mode_ == PLAYBACK_MODE_WARP_B) {
+      warp_b_.Init();
+    } else {
+      warp_.Init();
+    }
+    warp_shape_ = WARP_SHAPE_SAW;
+    warp_previous_freeze_ = parameters_.freeze;
+    warp_steps_seen_ = warp_button_steps_;
+  }
   bool benign_change = previous_playback_mode_ != PLAYBACK_MODE_SPECTRAL
     && playback_mode_ != PLAYBACK_MODE_SPECTRAL
     && playback_mode_ != PLAYBACK_MODE_RESONESTOR
