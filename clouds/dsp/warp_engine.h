@@ -326,6 +326,19 @@ class WarpEngineT {
     if (fm_zone < 0.0f) fm_zone = 0.0f;
     if (fm_zone > 1.0f) fm_zone = 1.0f;
 
+    // The cross-modulation path runs below the end of the blend. It delays
+    // the sound a little (the oversampling filters), so it keeps running
+    // through the blend and is faded out there: no jump at the boundary.
+    if (fm_zone < 1.0f) {
+      if (was_fm_) {
+        // The sample-rate converters were not running: clear them.
+        for (int i = 0; i < 2; ++i) up_[i].Init();
+        down_.Init();
+        was_fm_ = false;
+      }
+      RenderCrossModulation(p, sample_rate, size, fm_zone == 0.0f);
+    }
+
     if (fm_zone > 0.0f) {
       // "Off" has no oscillator: the FM zone is silent, as everywhere else.
       const WarpShape fm_shape = p.shape;
@@ -349,17 +362,10 @@ class WarpEngineT {
       for (size_t i = 0; i < size; ++i) {
         float c = carrier[i] * WARP_FM_GAIN;
         c = c > 1.5f ? 1.5f : (c < -1.5f ? -1.5f : c);
-        main_output[i] = modulator[i] + (c - modulator[i]) * fm_zone;
+        main_output[i] = fm_zone >= 1.0f
+            ? c : main_output[i] + (c - main_output[i]) * fm_zone;
       }
-      was_fm_ = true;
-    } else {
-      if (was_fm_) {
-        // The sample-rate converters were not running: clear them.
-        for (int i = 0; i < 2; ++i) up_[i].Init();
-        down_.Init();
-        was_fm_ = false;
-      }
-      RenderCrossModulation(p, sample_rate, size);
+      if (fm_zone >= 1.0f) was_fm_ = true;
     }
 
     // Safety net: a NaN or a runaway value would stay in the filters and the
@@ -382,14 +388,15 @@ class WarpEngineT {
   }
 
  private:
+  // with_carrier is false in the blend zone: the oscillator belongs to the FM.
   void RenderCrossModulation(const WarpParameters& p, float sample_rate,
-                             size_t size) {
+                             size_t size, bool with_carrier) {
     float* carrier = buffer_[0];
     float* modulator = buffer_[1];
     float* main_output = buffer_[2];
 
     // Carrier: the internal oscillator, or nothing at all.
-    if (p.shape == WARP_SHAPE_OFF) {
+    if (p.shape == WARP_SHAPE_OFF || !with_carrier) {
       for (size_t i = 0; i < size; ++i) carrier[i] = 0.0f;
     } else {
       oscillator_.Render(p.shape, p.note, 96000.0f / sample_rate, zero_,
