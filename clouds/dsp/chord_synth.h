@@ -45,10 +45,10 @@
 //   CPPFLAGS="... -DCHORD_DELAY_RATIO=1.0f -DCHORD_FIXED_SPREAD=0.3f"
 // Without a flag, the default below is used (the default build is the one
 // described in CHORD_MODE.md).
-//   CHORD_TEXTURE_MODE   1 = strum, DJ filter (default); 0 = no strum, a global
+//   CHORD_TEXTURE_MODE   3 = strum with the low-pass gate filter (default);
+//                        1 = strum, DJ filter; 0 = no strum, a global
 //                        envelope instead; 2 = low-pass gate pluck (not
-//                        maintained); 3 = strum with the low-pass gate filter
-//                        in place of the DJ filter
+//                        maintained)
 //   CHORD_SIZE_CURVE     1 = pad envelope curve (default), 0 = the first, glitchy one
 //   CHORD_FIXED_SPREAD   pan + chorus amount, 0..1 (0.7 = 2 o'clock), default 0.7
 //   CHORD_DELAY_RATIO    delay time as a fraction of the clock gap, default
@@ -60,7 +60,7 @@
 //   CHORD_ROOT_NOTE      MIDI note of the root with PITCH at noon, default 48 (C3)
 // ---------------------------------------------------------------------------
 #ifndef CHORD_TEXTURE_MODE
-#define CHORD_TEXTURE_MODE CHORD_TEXTURE_STRUM
+#define CHORD_TEXTURE_MODE CHORD_TEXTURE_STRUM_LPG
 #endif
 #ifndef CHORD_FIXED_SPREAD
 #define CHORD_FIXED_SPREAD 0.7f

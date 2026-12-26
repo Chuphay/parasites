@@ -28,6 +28,8 @@
 
 #include "clouds/dsp/granular_processor.h"
 
+#include <new>
+
 #include <cstring>
 
 #include "clouds/drivers/debug_pin.h"
@@ -57,7 +59,7 @@ void GranularProcessor::Init(
   buffer_size_[1] = small_buffer_size;
   
   num_channels_ = 2;
-  warp_.Init();
+  warp_ = NULL;
   warp_shape_ = WARP_SHAPE_SAW;
   warp_previous_freeze_ = false;
   warp_button_steps_ = 0;
@@ -115,8 +117,10 @@ void GranularProcessor::ProcessGranular(
     size_t size) {
   // At the exception of the spectral mode, all modes require the incoming
   // audio signal to be written to the recording buffer.
+  // (The Warp mode lives in that memory: it must not record there.)
   if (playback_mode_ != PLAYBACK_MODE_SPECTRAL &&
-      playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
+      playback_mode_ != PLAYBACK_MODE_RESONESTOR &&
+      playback_mode_ != PLAYBACK_MODE_WARP) {
     const float* input_samples = &input[0].l;
     const bool play = !parameters_.freeze ||
       playback_mode_ == PLAYBACK_MODE_OLIVERB;
@@ -360,11 +364,7 @@ void GranularProcessor::ProcessGranular(
     break;
 
     case PLAYBACK_MODE_WARP:
-      ProcessWarp(&warp_, input, output, size);
-      break;
-
-    case PLAYBACK_MODE_WARP_B:
-      ProcessWarp(&warp_b_, input, output, size);
+      if (warp_) ProcessWarp(warp_, input, output, size);
       break;
 
     default:
@@ -448,7 +448,8 @@ void GranularProcessor::Process(
   // Diffusion and pitch-shifting post-processings.
   if (playback_mode_ != PLAYBACK_MODE_SPECTRAL &&
       playback_mode_ != PLAYBACK_MODE_OLIVERB &&
-      playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
+      playback_mode_ != PLAYBACK_MODE_RESONESTOR &&
+      playback_mode_ != PLAYBACK_MODE_WARP) {
     float texture = parameters_.texture;
     float diffusion = playback_mode_ == PLAYBACK_MODE_GRANULAR 
         ? texture > 0.75f ? (texture - 0.75f) * 4.0f : 0.0f
@@ -525,8 +526,7 @@ void GranularProcessor::Process(
     // Chord mode is always 100% wet: the MIX page is the envelope.
     const float dry_wet_target =
         (playback_mode_ == PLAYBACK_MODE_SPECTRAL ||
-         playback_mode_ == PLAYBACK_MODE_WARP ||
-         playback_mode_ == PLAYBACK_MODE_WARP_B)
+         playback_mode_ == PLAYBACK_MODE_WARP)
             ? 0.999f : parameters_.dry_wet;
     ParameterInterpolator dry_wet_mod(&dry_wet_, dry_wet_target, size);
     for (size_t i = 0; i < size; ++i) {
@@ -647,11 +647,6 @@ void GranularProcessor::Prepare() {
   bool playback_mode_changed = previous_playback_mode_ != playback_mode_;
   if (warp_active() &&
       (playback_mode_changed || reset_buffers_)) {
-    if (playback_mode_ == PLAYBACK_MODE_WARP_B) {
-      warp_b_.Init();
-    } else {
-      warp_.Init();
-    }
     warp_shape_ = WARP_SHAPE_SAW;
     warp_previous_freeze_ = parameters_.freeze;
     warp_steps_seen_ = warp_button_steps_;
@@ -662,6 +657,8 @@ void GranularProcessor::Prepare() {
     && previous_playback_mode_ != PLAYBACK_MODE_RESONESTOR
     && playback_mode_ != PLAYBACK_MODE_OLIVERB
     && previous_playback_mode_ != PLAYBACK_MODE_OLIVERB
+    && playback_mode_ != PLAYBACK_MODE_WARP
+    && previous_playback_mode_ != PLAYBACK_MODE_WARP
     && previous_playback_mode_ != PLAYBACK_MODE_LAST;
   
   if (!reset_buffers_ && playback_mode_changed && benign_change) {
@@ -699,6 +696,20 @@ void GranularProcessor::Prepare() {
       workspace = static_cast<uint8_t*>(buffer[0]) + buffer_size[0];
     }
     float sr = sample_rate();
+
+    // The Warp engine borrows its memory from the tail of the sample memory
+    // (which the Warp modes do not otherwise use). The sample memory shrinks
+    // by that much, for both channels alike.
+    warp_ = NULL;
+    void* warp_memory = NULL;
+    if (warp_active()) {
+      size_t needed = sizeof(WarpEngine);
+      needed = (needed + 15) & ~static_cast<size_t>(15);
+      size_t usable = buffer_size[0] & ~static_cast<size_t>(15);
+      warp_memory = static_cast<uint8_t*>(buffer[0]) + (usable - needed);
+      buffer_size[0] -= needed;
+      if (buffer[1]) buffer_size[1] -= needed;
+    }
 
     BufferAllocator allocator(workspace, workspace_size);
     // The diffuser is not used in chord mode; its memory goes to the ensemble.
@@ -748,6 +759,10 @@ void GranularProcessor::Prepare() {
     } else if (playback_mode_ == PLAYBACK_MODE_RESONESTOR) {
       float* buf = (float*)buffer[0];
       resonestor_.Init(buf);
+    } else if (warp_active()) {
+      // Value-initialised: the memory held audio before.
+      warp_ = new (warp_memory) WarpEngine();
+      warp_->Init();
     } else {
       for (int32_t i = 0; i < num_channels_; ++i) {
         if (resolution() == 8) {

@@ -8,10 +8,8 @@
 //
 // Build flags:
 //   WARP_OVERSAMPLE    1, 2, 4 or 6. How much the cross-modulation algorithms
-//                      are oversampled (less aliasing, more CPU). Default 4.
-//   WARP_OVERSAMPLE_B  the same, for mode 7 (LEDs 1+4). Modes 6 and 7 are the same
-//                      Warp with two oversampling settings, to listen to the
-//                      difference by switching between them. Default 2.
+//                      are oversampled (less aliasing, more CPU). Default 2.
+//                      (1 and 4 were compared by ear and could not be told apart.)
 //   WARP_INPUT_DRIVE   drive of the input stage (0..1). Default 0.7.
 //   WARP_CARRIER_GAIN  level of the internal oscillator. Default 0.5.
 //   WARP_FM_GAIN       level of the FM oscillator. Default 0.8.
@@ -33,10 +31,7 @@
 #include "clouds/dsp/warp_tables.h"
 
 #ifndef WARP_OVERSAMPLE
-#define WARP_OVERSAMPLE 4
-#endif
-#ifndef WARP_OVERSAMPLE_B
-#define WARP_OVERSAMPLE_B 2
+#define WARP_OVERSAMPLE 2
 #endif
 #ifndef WARP_INPUT_DRIVE
 #define WARP_INPUT_DRIVE 0.7f
@@ -538,7 +533,6 @@ class WarpEngineT {
 };
 
 typedef WarpEngineT<WARP_OVERSAMPLE> WarpEngine;      // mode 6
-typedef WarpEngineT<WARP_OVERSAMPLE_B> WarpEngineB;   // mode 7
 
 }  // namespace clouds
 

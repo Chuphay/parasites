@@ -62,7 +62,6 @@ enum PlaybackMode {
   PLAYBACK_MODE_OLIVERB,
   PLAYBACK_MODE_RESONESTOR,
   PLAYBACK_MODE_WARP,    // LEDs [1,1,0,0].
-  PLAYBACK_MODE_WARP_B,  // LEDs [1,0,0,1]: the same, other oversampling.
   PLAYBACK_MODE_LAST
 };
 
@@ -113,8 +112,7 @@ class GranularProcessor {
   // the UI; the audio code picks the request up.
   inline void WarpNextShape() { ++warp_button_steps_; }
   inline bool warp_active() const {
-    return playback_mode_ == PLAYBACK_MODE_WARP ||
-           playback_mode_ == PLAYBACK_MODE_WARP_B;
+    return playback_mode_ == PLAYBACK_MODE_WARP;
   }
   inline int warp_shape() const { return static_cast<int>(warp_shape_); }
 
@@ -207,11 +205,9 @@ class GranularProcessor {
   ChordEnsemble chord_ensemble_;
   ChordDelay chord_delay_;
   ChordClock chord_clock_;
-  // Modes 6 and 7 never run together: they share the same memory.
-  union {
-    WarpEngine warp_;
-    WarpEngineB warp_b_;
-  };
+  // The Warp engine lives in the sample memory (carved off its tail when the
+  // Warp mode is selected), not in permanent RAM.
+  WarpEngine* warp_;
   template<class Engine>
   void ProcessWarp(Engine* engine, FloatFrame* input, FloatFrame* output,
                    size_t size);
