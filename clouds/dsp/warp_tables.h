@@ -8,7 +8,7 @@ namespace clouds {
 
 const int kWarpSrcTaps = 48;
 
-extern const float warp_lut_sin[1281];
+// The sine table is the stock one (lut_sin in clouds/resources.h): the same 1281 values.
 extern const float warp_lut_xfade_in[257];
 extern const float warp_lut_xfade_out[257];
 extern const float warp_lut_bipolar_fold[4097];

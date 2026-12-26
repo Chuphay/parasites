@@ -11,7 +11,7 @@ import numpy as np
 from scipy import signal
 
 TAPS = 48
-LUTS = ['lut_sin', 'lut_xfade_in', 'lut_xfade_out', 'lut_bipolar_fold',
+LUTS = ['lut_xfade_in', 'lut_xfade_out', 'lut_bipolar_fold',
         'lut_midi_to_f_high', 'lut_midi_to_f_low']
 
 def extract(src, name):

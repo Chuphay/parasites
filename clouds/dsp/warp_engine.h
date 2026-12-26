@@ -29,6 +29,7 @@
 
 #include "clouds/dsp/frame.h"
 #include "clouds/dsp/warp_tables.h"
+#include "clouds/resources.h"
 
 #ifndef WARP_OVERSAMPLE
 #define WARP_OVERSAMPLE 2
@@ -199,8 +200,8 @@ class WarpOscillator {
       modulated_phase += static_cast<int32_t>(modulation[i] * 0.5f * kToUint32);
       uint32_t integral = modulated_phase >> 22;
       float fractional = static_cast<float>(modulated_phase << 10) * kToFloat;
-      float a = warp_lut_sin[integral];
-      float b = warp_lut_sin[integral + 1];
+      float a = lut_sin[integral];
+      float b = lut_sin[integral + 1];
       out[i] = a + (b - a) * fractional;
     }
     phase_ = phase;
