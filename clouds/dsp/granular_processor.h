@@ -44,6 +44,7 @@
 #include "clouds/dsp/fx/oliverb.h"
 #include "clouds/dsp/granular_processor.h"
 #include "clouds/dsp/granular_sample_player.h"
+#include "clouds/dsp/landscape.h"
 #include "clouds/dsp/looping_sample_player.h"
 #include "clouds/dsp/pvoc/phase_vocoder.h"
 #include "clouds/dsp/sample_rate_converter.h"
@@ -111,9 +112,12 @@ class GranularProcessor {
   // Warp mode: the FREEZE button steps the oscillator waveform. Called from
   // the UI; the audio code picks the request up.
   inline void WarpNextShape() { ++warp_button_steps_; }
-  inline bool warp_active() const {
-    return playback_mode_ == PLAYBACK_MODE_WARP;
+  // The Warp mode: the Warp voice with an atmosphere and a DJ filter.
+  static inline bool IsWarpMode(int mode) {
+    return mode == PLAYBACK_MODE_WARP;
   }
+  inline bool warp_active() const { return IsWarpMode(playback_mode_); }
+  inline bool landscape_active() const { return warp_active(); }
   inline int warp_shape() const { return static_cast<int>(warp_shape_); }
 
   inline bool frozen() const {
@@ -208,6 +212,8 @@ class GranularProcessor {
   // The Warp engine lives in the sample memory (carved off its tail when the
   // Warp mode is selected), not in permanent RAM.
   WarpEngine* warp_;
+  // The atmosphere and the DJ filter, carved next to the engine.
+  Landscape* landscape_;
   template<class Engine>
   void ProcessWarp(Engine* engine, FloatFrame* input, FloatFrame* output,
                    size_t size);

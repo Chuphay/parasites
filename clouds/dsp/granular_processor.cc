@@ -45,6 +45,7 @@ namespace clouds {
 #ifndef WARP_ROOT_NOTE
 #define WARP_ROOT_NOTE 48
 #endif
+static const float kLandscapeDrift = LANDSCAPE_DRIFT;
 static const float kWarpRootNote = static_cast<float>(WARP_ROOT_NOTE);
 
 using namespace std;
@@ -60,6 +61,7 @@ void GranularProcessor::Init(
   
   num_channels_ = 2;
   warp_ = NULL;
+  landscape_ = NULL;
   warp_shape_ = WARP_SHAPE_SAW;
   warp_previous_freeze_ = false;
   warp_button_steps_ = 0;
@@ -120,7 +122,7 @@ void GranularProcessor::ProcessGranular(
   // (The Warp mode lives in that memory: it must not record there.)
   if (playback_mode_ != PLAYBACK_MODE_SPECTRAL &&
       playback_mode_ != PLAYBACK_MODE_RESONESTOR &&
-      playback_mode_ != PLAYBACK_MODE_WARP) {
+      !warp_active()) {
     const float* input_samples = &input[0].l;
     const bool play = !parameters_.freeze ||
       playback_mode_ == PLAYBACK_MODE_OLIVERB;
@@ -365,6 +367,10 @@ void GranularProcessor::ProcessGranular(
 
     case PLAYBACK_MODE_WARP:
       if (warp_) ProcessWarp(warp_, input, output, size);
+      if (landscape_) {
+        landscape_->atmosphere.Process(
+            output, size, parameters_.density, kLandscapeDrift, sample_rate());
+      }
       break;
 
     default:
@@ -449,7 +455,7 @@ void GranularProcessor::Process(
   if (playback_mode_ != PLAYBACK_MODE_SPECTRAL &&
       playback_mode_ != PLAYBACK_MODE_OLIVERB &&
       playback_mode_ != PLAYBACK_MODE_RESONESTOR &&
-      playback_mode_ != PLAYBACK_MODE_WARP) {
+      !warp_active()) {
     float texture = parameters_.texture;
     float diffusion = playback_mode_ == PLAYBACK_MODE_GRANULAR 
         ? texture > 0.75f ? (texture - 0.75f) * 4.0f : 0.0f
@@ -505,6 +511,14 @@ void GranularProcessor::Process(
         &out_[0].r, &out_[0].r, size, 2);
   }
   
+  // Warp mode: the DJ filter on the TEXTURE knob, over the voice and the
+  // atmosphere together. The drift nudges the knob a little.
+  if (warp_active() && landscape_) {
+    landscape_->filter.Process(
+        out_, size, parameters_.texture,
+        0.08f * kLandscapeDrift * landscape_->atmosphere.drift().wander());
+  }
+
   // Chord mode: the delay, after the filter (so that moving the filter is
   // heard in the echoes, also on a held drone), in time with the clock on the
   // input. FEEDBACK page of BLEND: fully counter-clockwise it is off; the echo
@@ -525,8 +539,7 @@ void GranularProcessor::Process(
   if (playback_mode_ != PLAYBACK_MODE_RESONESTOR) {
     // Chord mode is always 100% wet: the MIX page is the envelope.
     const float dry_wet_target =
-        (playback_mode_ == PLAYBACK_MODE_SPECTRAL ||
-         playback_mode_ == PLAYBACK_MODE_WARP)
+        (playback_mode_ == PLAYBACK_MODE_SPECTRAL || warp_active())
             ? 0.999f : parameters_.dry_wet;
     ParameterInterpolator dry_wet_mod(&dry_wet_, dry_wet_target, size);
     for (size_t i = 0; i < size; ++i) {
@@ -657,8 +670,8 @@ void GranularProcessor::Prepare() {
     && previous_playback_mode_ != PLAYBACK_MODE_RESONESTOR
     && playback_mode_ != PLAYBACK_MODE_OLIVERB
     && previous_playback_mode_ != PLAYBACK_MODE_OLIVERB
-    && playback_mode_ != PLAYBACK_MODE_WARP
-    && previous_playback_mode_ != PLAYBACK_MODE_WARP
+    && !IsWarpMode(playback_mode_)
+    && !IsWarpMode(previous_playback_mode_)
     && previous_playback_mode_ != PLAYBACK_MODE_LAST;
   
   if (!reset_buffers_ && playback_mode_changed && benign_change) {
@@ -701,12 +714,24 @@ void GranularProcessor::Prepare() {
     // (which the Warp modes do not otherwise use). The sample memory shrinks
     // by that much, for both channels alike.
     warp_ = NULL;
+    landscape_ = NULL;
     void* warp_memory = NULL;
+    void* landscape_memory = NULL;
     if (warp_active()) {
       size_t needed = sizeof(WarpEngine);
       needed = (needed + 15) & ~static_cast<size_t>(15);
+      if (landscape_active()) {
+        // The atmosphere and the DJ filter too.
+        size_t extra = sizeof(Landscape);
+        extra = (extra + 15) & ~static_cast<size_t>(15);
+        needed += extra;
+      }
       size_t usable = buffer_size[0] & ~static_cast<size_t>(15);
       warp_memory = static_cast<uint8_t*>(buffer[0]) + (usable - needed);
+      if (landscape_active()) {
+        size_t engine = (sizeof(WarpEngine) + 15) & ~static_cast<size_t>(15);
+        landscape_memory = static_cast<uint8_t*>(warp_memory) + engine;
+      }
       buffer_size[0] -= needed;
       if (buffer[1]) buffer_size[1] -= needed;
     }
@@ -763,6 +788,10 @@ void GranularProcessor::Prepare() {
       // Value-initialised: the memory held audio before.
       warp_ = new (warp_memory) WarpEngine();
       warp_->Init();
+      if (landscape_memory) {
+        landscape_ = new (landscape_memory) Landscape();
+        landscape_->Init();
+      }
     } else {
       for (int32_t i = 0; i < num_channels_; ++i) {
         if (resolution() == 8) {
